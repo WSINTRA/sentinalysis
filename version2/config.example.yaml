@@ -1,0 +1,31 @@
+# Hub (central server). Requires DATABASE_URL in the environment.
+hub:
+  enabled: true
+  grpc_host: 127.0.0.1   # non-loopback binds require tls.enabled (Tailscale allowed with a warning)
+  grpc_port: 50051
+  retention_days: 90
+  metrics_retention_days: 30
+  # Serve TLS (PEM files, e.g. from certbot). Restart the hub after renewal.
+  tls:
+    enabled: false
+    cert: /etc/letsencrypt/live/hub.example.com/fullchain.pem
+    key: /etc/letsencrypt/live/hub.example.com/privkey.pem
+
+# Daemon (client). Forwards to the hub; needs no database.
+daemon:
+  enabled: true
+  hub_addr: 127.0.0.1:50051   # use https://hub.example.com:50051 for TLS
+  tls:                        # optional; https:// already turns TLS on
+    ca_cert: null             # extra PEM CA for a private/self-signed hub
+    server_name: null         # verify against this name when connecting by IP
+  api_key: ""            # snt_..., or set SENTINEL_API_KEY_FILE
+  logs_enabled: true
+  containers: []         # Docker container names to tail
+  metrics_interval_secs: 30
+
+log_watching:
+  directories:
+    - path: /var/log/nginx
+      pattern: "*-access.log"   # skip error logs (not access-log format)
+  files:
+    - /var/log/auth.log

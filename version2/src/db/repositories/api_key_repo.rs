@@ -1,0 +1,181 @@
+//! Repository for hub API keys.
+//!
+//! The `api_keys` row is the single source of truth for identity and
+//! permissions: a key carries the trusted `agent_id`/`hostname`. Lookup
+//! goes through the indexed, public `key_id` column so authentication
+//! costs one indexed read plus one argon2 verify — never a scan.
+
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::error::SentinelError;
+
+/// Full key row as stored (never exposes the raw secret — only its
+/// argon2 `hash`).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ApiKeyRow {
+    pub id: Uuid,
+    pub name: String,
+    pub hash: String,
+    pub permissions: Vec<String>,
+    pub key_id: String,
+    pub agent_id: Option<String>,
+    pub hostname: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl ApiKeyRow {
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.revoked_at.is_none()
+    }
+}
+
+/// Values for a new key. The caller (CLI) computes the `key_id`, the
+/// argon2 `hash`, and the identity binding; the secret is never persisted.
+#[derive(Debug, Clone)]
+pub struct InsertApiKey {
+    pub name: String,
+    pub hash: String,
+    pub permissions: Vec<String>,
+    pub key_id: String,
+    pub agent_id: Option<String>,
+    pub hostname: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct ApiKeyRepository {
+    pool: PgPool,
+}
+
+impl ApiKeyRepository {
+    #[must_use]
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    /// Creates a key.
+    ///
+    /// # Errors
+    /// Database failure.
+    pub async fn create(&self, key: &InsertApiKey) -> Result<ApiKeyRow, SentinelError> {
+        let row = sqlx::query_as::<_, ApiKeyRow>(
+            r"INSERT INTO api_keys (name, hash, permissions, key_id, agent_id, hostname)
+              VALUES ($1, $2, $3, $4, $5, $6)
+              RETURNING id, name, hash, permissions, key_id, agent_id, hostname,
+                        created_at, last_used_at, revoked_at",
+        )
+        .bind(&key.name)
+        .bind(&key.hash)
+        .bind(&key.permissions)
+        .bind(&key.key_id)
+        .bind(key.agent_id.as_deref())
+        .bind(key.hostname.as_deref())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Fetches the active (non-revoked) key for a `key_id`.
+    ///
+    /// # Errors
+    /// Database failure.
+    pub async fn find_active_by_key_id(
+        &self,
+        key_id: &str,
+    ) -> Result<Option<ApiKeyRow>, SentinelError> {
+        let row = sqlx::query_as::<_, ApiKeyRow>(
+            r"SELECT id, name, hash, permissions, key_id, agent_id, hostname,
+                      created_at, last_used_at, revoked_at
+               FROM api_keys
+               WHERE key_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(key_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Updates `last_used_at` for a key.
+    ///
+    /// # Errors
+    /// Database failure.
+    pub async fn touch_last_used(&self, id: Uuid) -> Result<(), SentinelError> {
+        sqlx::query("UPDATE api_keys SET last_used_at = NOW() WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Revokes a key. Returns `false` if it was already revoked or unknown.
+    ///
+    /// # Errors
+    /// Database failure.
+    pub async fn revoke(&self, key_id: &str) -> Result<bool, SentinelError> {
+        let result = sqlx::query(
+            "UPDATE api_keys SET revoked_at = NOW() WHERE key_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(key_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Lists keys for management purposes. Never returns the hash.
+    ///
+    /// # Errors
+    /// Database failure.
+    pub async fn list(&self) -> Result<Vec<ApiKeySummary>, SentinelError> {
+        let rows = sqlx::query_as::<_, ApiKeySummary>(
+            r"SELECT key_id, name, agent_id, hostname, permissions,
+                      created_at, last_used_at, revoked_at
+               FROM api_keys ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+}
+
+/// Management view of a key: metadata only, no secret material.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ApiKeySummary {
+    pub key_id: String,
+    pub name: String,
+    pub agent_id: Option<String>,
+    pub hostname: Option<String>,
+    pub permissions: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_active_depends_on_revocation() {
+        let base = ApiKeyRow {
+            id: Uuid::new_v4(),
+            name: "test".into(),
+            hash: "hash".into(),
+            permissions: vec![],
+            key_id: "a1b2c3d4".into(),
+            agent_id: Some("ecom-01".into()),
+            hostname: Some("ecom-vps".into()),
+            created_at: Utc::now(),
+            last_used_at: None,
+            revoked_at: None,
+        };
+        assert!(base.is_active());
+
+        let mut revoked = base;
+        revoked.revoked_at = Some(Utc::now());
+        assert!(!revoked.is_active());
+    }
+}
