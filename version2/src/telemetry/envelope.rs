@@ -2,7 +2,8 @@
 //!
 //! ```json
 //! { "v": 1, "sid": "q7Z2mX0bYk4uTn1a", "seq": 0, "ver": "beta1+a1b2c3d", "t": 2050,
-//!   "evs": [ { "k": "start", "t": 412, "m": { "dpr": 3 }, "l": { "ref": "ig" } } ] }
+//!   "evs": [ { "k": "start", "t": 412, "dpr": 3, "src": { "s": "instagram", "c": "launch" } },
+//!            { "k": "load", "t": 1900, "ok": true, "ms": { "wasm": 1020, "assets": 1880 } } ] }
 //! ```
 //!
 //! - `v` must be 1. `sid` is random per page load (8–64 of `[A-Za-z0-9_-]`;
@@ -13,7 +14,10 @@
 //!   (`performance.now()`). The page's wall clock is never trusted: an
 //!   event's time is the receive time minus `(batch t − event t)`, clamped
 //!   to `[0, 6 h]`.
-//! - `k` is the event name; `m` numeric measures; `l` string labels.
+//! - `k` is the event name. Every other field is flattened: numbers become
+//!   measures, strings and booleans labels; one level of nesting becomes a
+//!   dotted key (`ms.wasm`, `src.s`, `fps.p50`); an array of scalars becomes
+//!   one comma-joined label (`eggs`). Deeper nesting is refused.
 //!
 //! One bad event is dropped and counted; a bad envelope refuses the batch.
 
@@ -45,8 +49,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_events: 30,
-            max_labels: 16,
-            max_measures: 16,
+            max_labels: 24,
+            max_measures: 24,
             max_label_chars: 200,
             max_name_len: 32,
             max_version_len: 40,
@@ -112,10 +116,10 @@ impl Refused {
 pub enum Dropped {
     Malformed,
     BadName,
+    /// A field with a bad key, a non-finite number or too deep nesting.
+    BadField,
     TooManyLabels,
-    BadLabel,
     TooManyMeasures,
-    BadMeasure,
     OverBatchCap,
 }
 
@@ -125,10 +129,9 @@ impl Dropped {
         match self {
             Self::Malformed => "malformed",
             Self::BadName => "bad_name",
+            Self::BadField => "bad_field",
             Self::TooManyLabels => "too_many_labels",
-            Self::BadLabel => "bad_label",
             Self::TooManyMeasures => "too_many_measures",
-            Self::BadMeasure => "bad_measure",
             Self::OverBatchCap => "over_batch_cap",
         }
     }
@@ -146,17 +149,6 @@ pub struct Envelope {
     pub t: Option<f64>,
     #[serde(default)]
     pub evs: Vec<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct WireEvent {
-    k: String,
-    #[serde(default)]
-    t: Option<f64>,
-    #[serde(default)]
-    m: BTreeMap<String, Value>,
-    #[serde(default)]
-    l: BTreeMap<String, Value>,
 }
 
 /// Parses a body (any content type: `sendBeacon` may send `text/plain`).
@@ -258,13 +250,24 @@ pub fn is_valid_name(name: &str, max_len: usize) -> bool {
         })
 }
 
-/// A label or measure key is `[a-z][a-z0-9_]{0,31}`.
+/// A label or measure key: a field name `[a-z][a-z0-9_]*`, optionally
+/// followed by one `.` and a child name `[a-z0-9_]+` (`ms.wasm`,
+/// `errs.9f3c21aa`); 48 bytes at most.
 #[must_use]
 pub fn is_valid_key(key: &str) -> bool {
-    let mut bytes = key.bytes();
-    matches!(bytes.next(), Some(b) if b.is_ascii_lowercase())
-        && key.len() <= 32
-        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    let (field, child) = match key.split_once('.') {
+        Some((f, c)) => (f, Some(c)),
+        None => (key, None),
+    };
+    let word = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    key.len() <= 48
+        && field.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && word(field)
+        && child.is_none_or(word)
 }
 
 type Checked = (String, i64, BTreeMap<String, f64>, BTreeMap<String, String>);
@@ -275,64 +278,88 @@ fn validate_event(
     ctx: &EdgeContext<'_>,
     limits: &Limits,
 ) -> Result<Checked, Dropped> {
-    let ev: WireEvent = serde_json::from_value(raw).map_err(|_| Dropped::Malformed)?;
-    if !is_valid_name(&ev.k, limits.max_name_len) {
+    let Value::Object(mut fields) = raw else {
+        return Err(Dropped::Malformed);
+    };
+    let Some(Value::String(name)) = fields.remove("k") else {
+        return Err(Dropped::Malformed);
+    };
+    if !is_valid_name(&name, limits.max_name_len) {
         return Err(Dropped::BadName);
     }
-    let labels = labels_of(ev.l, limits)?;
-    let measures = measures_of(ev.m, limits)?;
-    let timestamp_ms = ctx.received_ms - age_ms(batch_t, ev.t, limits.max_age_ms);
-    Ok((ev.k, timestamp_ms, measures, labels))
-}
-
-fn labels_of(
-    raw: BTreeMap<String, Value>,
-    limits: &Limits,
-) -> Result<BTreeMap<String, String>, Dropped> {
-    if raw.len() > limits.max_labels {
+    let event_t = match fields.remove("t") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(_) => return Err(Dropped::Malformed),
+    };
+    let mut flat = Flat::default();
+    for (key, value) in fields {
+        if !is_valid_key(&key) || key.contains('.') {
+            return Err(Dropped::BadField);
+        }
+        match value {
+            Value::Object(children) => {
+                for (child, value) in children {
+                    let dotted = format!("{key}.{child}");
+                    if !is_valid_key(&dotted) || matches!(value, Value::Object(_)) {
+                        return Err(Dropped::BadField);
+                    }
+                    flat.add(dotted, value, limits)?;
+                }
+            }
+            value => flat.add(key, value, limits)?,
+        }
+    }
+    if flat.labels.len() > limits.max_labels {
         return Err(Dropped::TooManyLabels);
     }
-    let mut labels = BTreeMap::new();
-    for (key, value) in raw {
-        if !is_valid_key(&key) {
-            return Err(Dropped::BadLabel);
-        }
-        let text = match value {
-            Value::Null => continue,
-            Value::String(s) => s,
-            Value::Bool(b) => b.to_string(),
-            Value::Number(n) => n.to_string(),
-            Value::Array(_) | Value::Object(_) => return Err(Dropped::BadLabel),
-        };
-        labels.insert(key, text.chars().take(limits.max_label_chars).collect());
-    }
-    Ok(labels)
-}
-
-fn measures_of(
-    raw: BTreeMap<String, Value>,
-    limits: &Limits,
-) -> Result<BTreeMap<String, f64>, Dropped> {
-    if raw.len() > limits.max_measures {
+    if flat.measures.len() > limits.max_measures {
         return Err(Dropped::TooManyMeasures);
     }
-    let mut measures = BTreeMap::new();
-    for (key, value) in raw {
-        if !is_valid_key(&key) {
-            return Err(Dropped::BadMeasure);
+    let timestamp_ms = ctx.received_ms - age_ms(batch_t, event_t, limits.max_age_ms);
+    Ok((name, timestamp_ms, flat.measures, flat.labels))
+}
+
+#[derive(Default)]
+struct Flat {
+    measures: BTreeMap<String, f64>,
+    labels: BTreeMap<String, String>,
+}
+
+impl Flat {
+    fn add(&mut self, key: String, value: Value, limits: &Limits) -> Result<(), Dropped> {
+        let cut = |s: &str| s.chars().take(limits.max_label_chars).collect::<String>();
+        match value {
+            Value::Null => {}
+            Value::Number(n) => {
+                let x = n
+                    .as_f64()
+                    .filter(|x| x.is_finite())
+                    .ok_or(Dropped::BadField)?;
+                self.measures.insert(key, x);
+            }
+            Value::Bool(b) => {
+                self.labels.insert(key, b.to_string());
+            }
+            Value::String(s) => {
+                self.labels.insert(key, cut(&s));
+            }
+            Value::Array(items) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Value::String(s) => parts.push(s),
+                        Value::Number(n) => parts.push(n.to_string()),
+                        Value::Bool(b) => parts.push(b.to_string()),
+                        _ => return Err(Dropped::BadField),
+                    }
+                }
+                self.labels.insert(key, cut(&parts.join(",")));
+            }
+            Value::Object(_) => return Err(Dropped::BadField),
         }
-        let x = match value {
-            Value::Null => continue,
-            Value::Bool(b) => f64::from(u8::from(b)),
-            Value::Number(n) => n.as_f64().ok_or(Dropped::BadMeasure)?,
-            _ => return Err(Dropped::BadMeasure),
-        };
-        if !x.is_finite() {
-            return Err(Dropped::BadMeasure);
-        }
-        measures.insert(key, x);
+        Ok(())
     }
-    Ok(measures)
 }
 
 /// The client's relative age of an event, clamped to `[0, max_age_ms]`.
@@ -374,22 +401,33 @@ mod tests {
     }
 
     #[test]
-    fn test_valid_event_kept_with_edge_fields_and_relative_time() {
+    fn test_plan_shaped_events_flattened() {
         let out = run(&batch(&json!([
-            { "k": "start", "t": 4_000, "m": { "load_s": 4.2, "ret": true }, "l": { "ref": "ig", "dpr": 2 } }
+            { "k": "start", "t": 4_000, "dpr": 2, "src": { "s": "instagram", "ref": "l.instagram.com" } },
+            { "k": "load", "t": 5_000, "ok": true, "ms": { "wasm": 4020, "assets": 9100 } },
+            { "k": "end", "t": 9_000, "eggs": ["clocks", "derby"], "errs": { "9f3c21aa": 3 } }
         ])))
         .unwrap();
-        assert!(out.dropped.is_empty());
-        let e = &out.events[0];
-        assert_eq!(e.name, "start");
-        assert!((e.measures["load_s"] - 4.2).abs() < f64::EPSILON);
-        assert!((e.measures["ret"] - 1.0).abs() < f64::EPSILON);
-        assert_eq!(e.labels["ref"], "ig");
-        assert_eq!(e.labels["dpr"], "2");
-        assert_eq!(e.timestamp_ms, RECEIVED - 6_000);
-        assert_eq!((e.seq, e.idx), (Some(2), 0));
-        assert_eq!(e.visitor.as_deref(), Some("0123456789abcdef"));
-        assert_eq!((e.browser.as_str(), e.os.as_str()), ("chrome", "ios"));
+        assert!(out.dropped.is_empty(), "{:?}", out.dropped);
+        let start = &out.events[0];
+        assert_eq!(start.name, "start");
+        assert!((start.measures["dpr"] - 2.0).abs() < f64::EPSILON);
+        assert_eq!(start.labels["src.s"], "instagram");
+        assert_eq!(start.labels["src.ref"], "l.instagram.com");
+        assert_eq!(start.timestamp_ms, RECEIVED - 6_000);
+        assert_eq!((start.seq, start.idx), (Some(2), 0));
+        assert_eq!(start.visitor.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(
+            (start.browser.as_str(), start.os.as_str()),
+            ("chrome", "ios")
+        );
+        let load = &out.events[1];
+        assert_eq!(load.labels["ok"], "true");
+        assert!((load.measures["ms.assets"] - 9100.0).abs() < f64::EPSILON);
+        let end = &out.events[2];
+        assert_eq!(end.labels["eggs"], "clocks,derby");
+        assert!((end.measures["errs.9f3c21aa"] - 3.0).abs() < f64::EPSILON);
+        assert_eq!(end.idx, 2);
     }
 
     #[test]
@@ -425,16 +463,20 @@ mod tests {
     #[test]
     fn test_bad_events_dropped_with_reason_rest_kept() {
         let many: serde_json::Map<String, Value> =
-            (0..17).map(|i| (format!("k{i}"), json!(1))).collect();
+            (0..25).map(|i| (format!("k{i}"), json!(1))).collect();
+        let many_labels: serde_json::Map<String, Value> =
+            (0..25).map(|i| (format!("k{i}"), json!("x"))).collect();
         let out = run(&batch(&json!([
             { "k": "ok" },
             "not an object",
+            { "t": 5 },
             { "k": "Bad Name" },
-            { "k": "ok", "l": { "Bad": "x" } },
-            { "k": "ok", "l": { "x": { "nested": 1 } } },
-            { "k": "ok", "l": many.clone() },
-            { "k": "ok", "m": many },
-            { "k": "ok", "m": { "x": "1" } },
+            { "k": "ok", "Bad": "x" },
+            { "k": "ok", "a": { "b": { "c": 1 } } },
+            { "k": "ok", "a": [ { "b": 1 } ] },
+            { "k": "ok", "t": "soon" },
+            Value::Object({ let mut m = many_labels; m.insert("k".into(), json!("ok")); m }),
+            Value::Object({ let mut m = many; m.insert("k".into(), json!("ok")); m }),
         ])))
         .unwrap();
         assert_eq!(out.events.len(), 1);
@@ -442,14 +484,26 @@ mod tests {
             out.dropped,
             vec![
                 Dropped::Malformed,
+                Dropped::Malformed,
                 Dropped::BadName,
-                Dropped::BadLabel,
-                Dropped::BadLabel,
+                Dropped::BadField,
+                Dropped::BadField,
+                Dropped::BadField,
+                Dropped::Malformed,
                 Dropped::TooManyLabels,
                 Dropped::TooManyMeasures,
-                Dropped::BadMeasure,
             ]
         );
+    }
+
+    #[test]
+    fn test_keys_allow_one_dotted_level() {
+        assert!(is_valid_key("ms.wasm"));
+        assert!(is_valid_key("errs.9f3c21aa"));
+        assert!(!is_valid_key("9lives"));
+        assert!(!is_valid_key("a.b.c"));
+        assert!(!is_valid_key("a."));
+        assert!(!is_valid_key("Ref"));
     }
 
     #[test]
@@ -463,7 +517,7 @@ mod tests {
     #[test]
     fn test_long_label_cut_and_empty_version_unknown() {
         let out = run(&json!({ "v": 1, "sid": "q7Z2mX0bYk4uTn1a",
-            "evs": [ { "k": "err", "l": { "msg": "x".repeat(500) } } ] }))
+            "evs": [ { "k": "err", "msg": "x".repeat(500) } ] }))
         .unwrap();
         assert_eq!(out.events[0].labels["msg"].len(), 200);
         assert_eq!(out.events[0].app_version, "unknown");
