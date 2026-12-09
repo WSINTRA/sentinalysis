@@ -6,7 +6,8 @@
 //! and classifies every line, and forwards structured entries, system
 //! metrics, and Docker logs to the hub over gRPC. See the module docs of
 //! [`hub`], [`daemon`], and [`log_scanner`] for the respective halves of
-//! the system.
+//! the system. [`telemetry`] holds the pure part of app telemetry
+//! (beacons from web apps), shared by the daemon's beacon route and the hub.
 
 pub mod config;
 pub mod daemon;
@@ -15,3 +16,4 @@ pub mod error;
 pub mod hub;
 pub mod log_scanner;
 pub mod setup;
+pub mod telemetry;
