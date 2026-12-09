@@ -112,6 +112,57 @@ pub struct HubConfig {
     /// Retention window for `telemetry_events` (days; 0 disables).
     #[serde(default = "default_telemetry_retention_days")]
     pub telemetry_retention_days: u32,
+    /// The read API and dashboard (HTTP, behind nginx for TLS).
+    #[serde(default)]
+    pub http: HubHttpConfig,
+}
+
+/// The hub's HTTP side (telemetry read API and dashboard). It speaks
+/// plain HTTP, so it binds loopback and nginx terminates TLS in front.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HubHttpConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    /// The public base URL nginx serves it at (logged at startup).
+    pub public_url: Option<String>,
+}
+
+impl Default for HubHttpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: "127.0.0.1".into(),
+            port: 8080,
+            public_url: None,
+        }
+    }
+}
+
+impl HubHttpConfig {
+    /// The HTTP server has no TLS of its own: a public bind is refused
+    /// (put nginx in front), Tailscale is allowed with a warning.
+    ///
+    /// # Errors
+    /// `ConfigError` for a non-loopback, non-Tailscale host.
+    pub fn validate_bind_security(&self) -> Result<(), SentinelError> {
+        match HubConfig::parse_host(&self.host) {
+            Some(ip) if ip.is_loopback() => Ok(()),
+            Some(ip) if HubConfig::is_tailscale(ip) => {
+                tracing::warn!(
+                    host = %self.host,
+                    "hub.http.host is a Tailscale address: plain HTTP inside WireGuard"
+                );
+                Ok(())
+            }
+            _ => Err(SentinelError::ConfigError(format!(
+                "hub.http.host '{}' is not loopback; the HTTP server has no TLS of its own, \
+                 so bind 127.0.0.1 and let nginx terminate TLS in front",
+                self.host
+            ))),
+        }
+    }
 }
 
 fn default_telemetry_retention_days() -> u32 {
@@ -128,6 +179,7 @@ impl Default for HubConfig {
             retention_days: 90,
             metrics_retention_days: 30,
             telemetry_retention_days: default_telemetry_retention_days(),
+            http: HubHttpConfig::default(),
         }
     }
 }

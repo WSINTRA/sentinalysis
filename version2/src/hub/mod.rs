@@ -15,6 +15,7 @@ pub mod pb {
 
 pub mod auth;
 pub mod grpc;
+pub mod http;
 pub mod keys_cli;
 pub mod retention;
 pub mod run_hub;
