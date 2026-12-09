@@ -55,5 +55,16 @@ pub async fn prune_all(pool: &PgPool, hub: &HubConfig) -> Result<(), SentinelErr
             "metric retention prune complete"
         );
     }
+    if hub.telemetry_retention_days > 0 {
+        let events =
+            crate::db::repositories::telemetry_repo::TelemetryRepository::new(pool.clone())
+                .prune(hub.telemetry_retention_days)
+                .await?;
+        tracing::info!(
+            days = hub.telemetry_retention_days,
+            telemetry_events = events,
+            "telemetry retention prune complete"
+        );
+    }
     Ok(())
 }

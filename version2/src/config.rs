@@ -109,6 +109,13 @@ pub struct HubConfig {
     pub retention_days: u32,
     /// Retention window for `system_metrics` (days; 0 disables).
     pub metrics_retention_days: u32,
+    /// Retention window for `telemetry_events` (days; 0 disables).
+    #[serde(default = "default_telemetry_retention_days")]
+    pub telemetry_retention_days: u32,
+}
+
+fn default_telemetry_retention_days() -> u32 {
+    90
 }
 
 impl Default for HubConfig {
@@ -120,6 +127,7 @@ impl Default for HubConfig {
             tls: TlsConfig::default(),
             retention_days: 90,
             metrics_retention_days: 30,
+            telemetry_retention_days: default_telemetry_retention_days(),
         }
     }
 }

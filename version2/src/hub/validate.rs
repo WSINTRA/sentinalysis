@@ -4,7 +4,7 @@
 //! Postgres `CHECK` constraints as defense in depth. Rejections are always
 //! explicit (a reason is returned); data is never silently dropped.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -182,6 +182,84 @@ pub fn sanitize_message(raw: &str) -> String {
         end -= 1;
     }
     format!("{}…", &trimmed[..end])
+}
+
+/// Most events accepted in one `SendTelemetry` call.
+pub const MAX_TELEMETRY_EVENTS: usize = 500;
+
+fn telemetry_app_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,63}$").expect("valid regex"))
+}
+
+/// Checks a telemetry app name (`choreagry`).
+pub fn telemetry_app(value: &str) -> Result<(), String> {
+    if !telemetry_app_re().is_match(value) {
+        return Err(format!(
+            "app '{value}' must match [a-z0-9][a-z0-9._-] and be 1..=64 chars"
+        ));
+    }
+    Ok(())
+}
+
+/// Checks one relayed telemetry event against the same limits the
+/// daemon's beacon route applies (a daemon is trusted to relay, not to be
+/// correct). Never echoes label values in the error.
+pub fn telemetry_event(
+    event: &crate::hub::pb::TelemetryEvent,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    use crate::telemetry::envelope::{Limits, is_valid_key, is_valid_name, is_valid_session};
+    use crate::telemetry::visitor::is_valid_visitor;
+    let limits = Limits::default();
+    telemetry_app(&event.app)?;
+    if !is_valid_session(&event.session) {
+        return Err("bad session id".into());
+    }
+    if !is_valid_name(&event.name, limits.max_name_len) {
+        return Err("bad event name".into());
+    }
+    if event.app_version.is_empty()
+        || event.app_version.len() > limits.max_version_len
+        || event.app_version.chars().any(char::is_control)
+    {
+        return Err("bad app_version".into());
+    }
+    if event
+        .visitor
+        .as_deref()
+        .is_some_and(|v| !is_valid_visitor(v))
+    {
+        return Err("bad visitor hash".into());
+    }
+    for family in [&event.browser, &event.os] {
+        if family.is_empty() || family.len() > 16 || !family.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            return Err("bad browser/os family".into());
+        }
+    }
+    if event.labels.len() > limits.max_labels || event.measures.len() > limits.max_measures {
+        return Err("too many labels or measures".into());
+    }
+    if event
+        .labels
+        .iter()
+        .any(|(k, v)| !is_valid_key(k) || v.chars().count() > limits.max_label_chars)
+    {
+        return Err("bad label".into());
+    }
+    if event
+        .measures
+        .iter()
+        .any(|(k, v)| !is_valid_key(k) || !v.is_finite())
+    {
+        return Err("bad measure".into());
+    }
+    let ts = Utc
+        .timestamp_millis_opt(event.timestamp_ms)
+        .single()
+        .ok_or("bad timestamp")?;
+    timestamp(ts, now)
 }
 
 #[cfg(test)]

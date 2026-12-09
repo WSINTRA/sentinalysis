@@ -1,9 +1,13 @@
 //! `sentinel hub-key` — manage hub API keys.
 //!
 //! Keys are generated here, shown exactly once, and stored only as an
-//! argon2 hash plus the public `key_id` lookup prefix. Every key is bound
-//! to one agent: it carries the trusted `agent_id`/`hostname` and the
-//! ingest permissions.
+//! argon2 hash plus the public `key_id` lookup prefix. Two kinds:
+//!
+//! - **daemon keys** (`create`): bound to one agent, carrying the trusted
+//!   `agent_id`/`hostname`, the ingest permissions, and the apps the daemon
+//!   may relay telemetry for (`--telemetry-app`, or later `allow-telemetry`);
+//! - **reader keys** (`create-reader`): `read:telemetry` only, for the
+//!   dashboard and the insights API; bound to no agent, can ingest nothing.
 
 use clap::Subcommand;
 use tracing::info;
@@ -22,6 +26,24 @@ pub enum HubKeyAction {
         /// Hostname stored with the key (defaults to the agent id).
         #[arg(long)]
         hostname: Option<String>,
+        /// An app this daemon may relay telemetry beacons for (repeatable);
+        /// grants `ingest:telemetry`.
+        #[arg(long = "telemetry-app")]
+        telemetry_apps: Vec<String>,
+    },
+    /// Create a dashboard / insights reader key (`read:telemetry` only).
+    CreateReader {
+        /// A name for the key (e.g. the person or tool using it).
+        name: String,
+    },
+    /// Set the apps an existing daemon key may relay telemetry for
+    /// (replaces the list; grants `ingest:telemetry`).
+    AllowTelemetry {
+        /// The 8-hex key id (the segment after `snt_`).
+        key_id: String,
+        /// App names, e.g. `choreagry`.
+        #[arg(required = true)]
+        apps: Vec<String>,
     },
     /// List keys (metadata only — secrets are never stored or shown).
     List,
@@ -42,31 +64,46 @@ pub async fn run(action: HubKeyAction, database_url: &str) -> Result<(), Sentine
     let repo = ApiKeyRepository::new(pool);
 
     match &action {
-        HubKeyAction::Create { agent, hostname } => {
+        HubKeyAction::Create {
+            agent,
+            hostname,
+            telemetry_apps,
+        } => {
+            validate_apps(telemetry_apps)?;
             let (raw_key, key_id) = generate_key();
             let hash = hash_key(&raw_key)?;
+            let mut permissions = vec![
+                Permission::IngestMetrics.as_str().into(),
+                Permission::IngestLogs.as_str().into(),
+            ];
+            if !telemetry_apps.is_empty() {
+                permissions.push(Permission::IngestTelemetry.as_str().into());
+            }
             let row = repo
                 .create(&InsertApiKey {
                     name: agent.clone(),
                     hash,
-                    permissions: vec![
-                        Permission::IngestMetrics.as_str().into(),
-                        Permission::IngestLogs.as_str().into(),
-                    ],
+                    permissions,
                     key_id: key_id.clone(),
                     agent_id: Some(agent.clone()),
                     hostname: Some(hostname.clone().unwrap_or_else(|| agent.clone())),
+                    telemetry_apps: telemetry_apps.clone(),
                 })
                 .await?;
 
             println!("API key created for agent '{}'", row.name);
             println!("  key_id:   {key_id}");
             println!("  hostname: {}", row.hostname.clone().unwrap_or_default());
+            if !row.telemetry_apps.is_empty() {
+                println!("  telemetry apps: {}", row.telemetry_apps.join(", "));
+            }
             println!("  key:      {raw_key}");
             println!();
             println!("Store this key now — it is shown exactly once and never again.");
             Ok(())
         }
+        HubKeyAction::CreateReader { name } => create_reader(&repo, name).await,
+        HubKeyAction::AllowTelemetry { key_id, apps } => allow_telemetry(&repo, key_id, apps).await,
         HubKeyAction::List => {
             let keys = repo.list().await?;
             if keys.is_empty() {
@@ -106,6 +143,56 @@ pub async fn run(action: HubKeyAction, database_url: &str) -> Result<(), Sentine
             Ok(())
         }
     }
+}
+
+/// `hub-key create-reader`.
+async fn create_reader(repo: &ApiKeyRepository, name: &str) -> Result<(), SentinelError> {
+    let (raw_key, key_id) = generate_key();
+    let hash = hash_key(&raw_key)?;
+    repo.create(&InsertApiKey {
+        name: name.to_string(),
+        hash,
+        permissions: vec![Permission::ReadTelemetry.as_str().into()],
+        key_id: key_id.clone(),
+        agent_id: None,
+        hostname: None,
+        telemetry_apps: Vec::new(),
+    })
+    .await?;
+    println!("Reader key created '{name}' (read:telemetry)");
+    println!("  key_id:   {key_id}");
+    println!("  key:      {raw_key}");
+    println!();
+    println!("Use it as the dashboard password (any user name) or as X-API-KEY.");
+    println!("Store this key now — it is shown exactly once and never again.");
+    Ok(())
+}
+
+/// `hub-key allow-telemetry`.
+async fn allow_telemetry(
+    repo: &ApiKeyRepository,
+    key_id: &str,
+    apps: &[String],
+) -> Result<(), SentinelError> {
+    validate_apps(apps)?;
+    if repo.set_telemetry_apps(key_id, apps).await? {
+        println!(
+            "Key '{key_id}' may now relay telemetry for: {}",
+            apps.join(", ")
+        );
+        println!("Note: the running hub picks this up within 60s (key cache TTL).");
+    } else {
+        println!("No active daemon key '{key_id}'.");
+    }
+    Ok(())
+}
+
+/// App names follow the `telemetry_events.app` rule.
+fn validate_apps(apps: &[String]) -> Result<(), SentinelError> {
+    for app in apps {
+        crate::hub::validate::telemetry_app(app).map_err(SentinelError::ConfigError)?;
+    }
+    Ok(())
 }
 
 fn truncate(value: &str, max: usize) -> String {

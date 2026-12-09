@@ -16,9 +16,14 @@ use crate::db::repositories::api_key_repo::ApiKeyRepository;
 use crate::db::repositories::log_entry_repo::LogEntryRepository;
 use crate::db::repositories::service_repo::ServiceRepository;
 use crate::db::repositories::system_metric_repo::{InsertSystemMetric, SystemMetricRepository};
+use crate::db::repositories::telemetry_repo::{InsertTelemetryEvent, TelemetryRepository};
 use crate::hub::auth::{AuthError, AuthService, Permission, Principal};
 use crate::hub::pb::ingest_server::Ingest;
-use crate::hub::pb::{Ack, LogLine, LogsRequest, MetricPoint, MetricsRequest, ParsedLogEntry};
+use crate::hub::pb::{
+    Ack, LogLine, LogsRequest, MetricPoint, MetricsRequest, ParsedLogEntry, TelemetryEvent,
+    TelemetryRequest,
+};
+use crate::hub::telemetry_stats::TelemetryStats;
 use crate::hub::validate;
 
 /// The gRPC ingestion service. Cheap to clone; shares the auth cache.
@@ -29,6 +34,8 @@ pub struct IngestService {
     metrics: SystemMetricRepository,
     logs: LogEntryRepository,
     services: ServiceRepository,
+    telemetry: TelemetryRepository,
+    stats: TelemetryStats,
 }
 
 impl IngestService {
@@ -40,8 +47,17 @@ impl IngestService {
             agents: AgentRepository::new(pool.clone()),
             metrics: SystemMetricRepository::new(pool.clone()),
             logs: LogEntryRepository::new(pool.clone()),
-            services: ServiceRepository::new(pool),
+            services: ServiceRepository::new(pool.clone()),
+            telemetry: TelemetryRepository::new(pool),
+            stats: TelemetryStats::new(),
         }
+    }
+
+    /// Shares telemetry counters with the HTTP status endpoint.
+    #[must_use]
+    pub fn with_stats(mut self, stats: TelemetryStats) -> Self {
+        self.stats = stats;
+        self
     }
 
     /// Authenticates the request: extracts `x-api-key` metadata, applies
@@ -230,6 +246,35 @@ fn validate_parsed_entry(parsed: &ParsedLogEntry, hostname: &str) -> Result<Pars
     })
 }
 
+/// Checks a relayed event and maps it to a row; `agent_id` comes from the
+/// key row.
+pub fn validate_telemetry_event(
+    event: &TelemetryEvent,
+    agent_id: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<InsertTelemetryEvent, String> {
+    validate::telemetry_event(event, now)?;
+    Ok(InsertTelemetryEvent {
+        app: event.app.clone(),
+        agent_id: agent_id.to_string(),
+        session: event.session.clone(),
+        seq: event.seq.map(i64::from),
+        idx: i32::try_from(event.idx).map_err(|_| "bad idx")?,
+        name: event.name.clone(),
+        timestamp: Utc
+            .timestamp_millis_opt(event.timestamp_ms)
+            .single()
+            .ok_or("bad timestamp")?,
+        app_version: event.app_version.clone(),
+        visitor: event.visitor.clone(),
+        browser: event.browser.clone(),
+        os: event.os.clone(),
+        bot: event.bot,
+        measures: event.measures.clone().into_iter().collect(),
+        labels: event.labels.clone().into_iter().collect(),
+    })
+}
+
 #[tonic::async_trait]
 impl Ingest for IngestService {
     async fn send_metrics(
@@ -379,6 +424,84 @@ impl Ingest for IngestService {
             count: u32::try_from(entries.len()).unwrap_or(u32::MAX),
         }))
     }
+
+    async fn send_telemetry(
+        &self,
+        request: Request<TelemetryRequest>,
+    ) -> Result<Response<Ack>, Status> {
+        let principal = self.authorize(&request).await?;
+
+        if !principal.permissions.contains(&Permission::IngestTelemetry) {
+            self.stats.reject("permission", 1);
+            return Err(Status::permission_denied("key lacks ingest:telemetry"));
+        }
+        let Some(agent_id) = &principal.agent_id else {
+            self.stats.reject("permission", 1);
+            return Err(Status::permission_denied(
+                "this key is not bound to an agent; agent keys are required for ingestion",
+            ));
+        };
+
+        let req = request.into_inner();
+        if req.events.len() > validate::MAX_TELEMETRY_EVENTS {
+            self.stats.reject("batch_too_large", 1);
+            return Err(Status::invalid_argument(format!(
+                "batch exceeds {} events",
+                validate::MAX_TELEMETRY_EVENTS
+            )));
+        }
+
+        let now = Utc::now();
+        let mut rows = Vec::with_capacity(req.events.len());
+        let (mut not_allowed, mut invalid) = (0u64, 0u64);
+        for event in &req.events {
+            if !principal.telemetry_apps.iter().any(|a| a == &event.app) {
+                not_allowed += 1;
+                continue;
+            }
+            match validate_telemetry_event(event, agent_id, now) {
+                Ok(row) => rows.push(row),
+                Err(reason) => {
+                    invalid += 1;
+                    tracing::debug!(reason, agent_id, "rejected telemetry event");
+                }
+            }
+        }
+        if not_allowed > 0 {
+            tracing::warn!(
+                agent_id,
+                events = not_allowed,
+                "telemetry for an app not on this key's allowlist (hub-key allow-telemetry)"
+            );
+        }
+        self.stats.reject("app_not_allowed", not_allowed);
+        self.stats.reject("invalid", invalid);
+
+        let stored = if rows.is_empty() {
+            0
+        } else {
+            self.telemetry
+                .insert_batch(&rows)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?
+        };
+        let duplicates = (rows.len() as u64).saturating_sub(stored);
+        self.stats
+            .forwarded(agent_id, now, stored, duplicates, req.edge.as_ref());
+
+        tracing::debug!(
+            agent_id,
+            stored,
+            duplicates,
+            not_allowed,
+            invalid,
+            "telemetry ingested"
+        );
+        Ok(Response::new(Ack {
+            accepted: true,
+            count: u32::try_from(stored).unwrap_or(u32::MAX),
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -482,5 +605,60 @@ mod tests {
         let e = validate_log_line(&line, "vps2").unwrap();
         assert_eq!(e.source_host.as_deref(), Some("vps2"));
         assert_eq!(e.level, "info");
+    }
+
+    fn telemetry_event() -> TelemetryEvent {
+        TelemetryEvent {
+            app: "choreagry".into(),
+            session: "q7Z2mX0bYk4uTn1a".into(),
+            seq: Some(3),
+            idx: 1,
+            name: "load".into(),
+            timestamp_ms: Utc::now().timestamp_millis(),
+            app_version: "beta1".into(),
+            visitor: Some("0123456789abcdef".into()),
+            browser: "chrome".into(),
+            os: "ios".into(),
+            bot: false,
+            measures: [("ms.assets".to_string(), 9100.0)].into(),
+            labels: [("ok".to_string(), "true".to_string())].into(),
+        }
+    }
+
+    #[test]
+    fn test_validate_telemetry_event_maps_fields_and_binds_agent() {
+        let row = validate_telemetry_event(&telemetry_event(), "vps1", Utc::now()).unwrap();
+        assert_eq!(row.agent_id, "vps1");
+        assert_eq!((row.seq, row.idx), (Some(3), 1));
+        assert_eq!(row.labels["ok"], "true");
+        assert!((row.measures["ms.assets"] - 9100.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_validate_telemetry_event_rejects_bad_relays() {
+        let now = Utc::now();
+        let cases: Vec<fn(&mut TelemetryEvent)> = vec![
+            |e| e.app = "Bad App".into(),
+            |e| e.session = "x".into(),
+            |e| e.name = "Load".into(),
+            |e| e.visitor = Some("203.0.113.7".into()),
+            |e| e.browser = "Mozilla/5.0 (X11)".into(),
+            |e| e.app_version = String::new(),
+            |e| e.timestamp_ms = 0,
+            |e| {
+                e.measures.insert("x".into(), f64::NAN);
+            },
+            |e| {
+                e.labels.insert("msg".into(), "x".repeat(201));
+            },
+        ];
+        for (i, mutate) in cases.into_iter().enumerate() {
+            let mut e = telemetry_event();
+            mutate(&mut e);
+            assert!(
+                validate_telemetry_event(&e, "vps1", now).is_err(),
+                "case {i}"
+            );
+        }
     }
 }

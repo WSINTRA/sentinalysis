@@ -59,6 +59,10 @@ fn key_format_re() -> &'static Regex {
 pub enum Permission {
     IngestMetrics,
     IngestLogs,
+    /// Relay app telemetry (only for the apps on the key row).
+    IngestTelemetry,
+    /// Read telemetry insights and the dashboard.
+    ReadTelemetry,
 }
 
 impl Permission {
@@ -68,6 +72,8 @@ impl Permission {
         match self {
             Self::IngestMetrics => "ingest:metrics",
             Self::IngestLogs => "ingest:logs",
+            Self::IngestTelemetry => "ingest:telemetry",
+            Self::ReadTelemetry => "read:telemetry",
         }
     }
 
@@ -76,6 +82,8 @@ impl Permission {
         match value {
             "ingest:metrics" => Some(Self::IngestMetrics),
             "ingest:logs" => Some(Self::IngestLogs),
+            "ingest:telemetry" => Some(Self::IngestTelemetry),
+            "read:telemetry" => Some(Self::ReadTelemetry),
             _ => None,
         }
     }
@@ -91,6 +99,8 @@ pub struct Principal {
     pub agent_id: Option<String>,
     /// Present only for agent keys (trusted hostname, set at key creation).
     pub hostname: Option<String>,
+    /// Apps this key may relay telemetry for (empty = none).
+    pub telemetry_apps: Vec<String>,
 }
 
 impl Principal {
@@ -308,6 +318,7 @@ fn principal_from_row(row: &ApiKeyRow) -> Principal {
         permissions,
         agent_id: row.agent_id.clone(),
         hostname: row.hostname.clone(),
+        telemetry_apps: row.telemetry_apps.clone(),
     }
 }
 
@@ -388,7 +399,12 @@ mod tests {
 
     #[test]
     fn permission_strings_roundtrip() {
-        for p in [Permission::IngestMetrics, Permission::IngestLogs] {
+        for p in [
+            Permission::IngestMetrics,
+            Permission::IngestLogs,
+            Permission::IngestTelemetry,
+            Permission::ReadTelemetry,
+        ] {
             assert_eq!(Permission::parse(p.as_str()), Some(p));
         }
         assert_eq!(Permission::parse("bogus"), None);
@@ -401,6 +417,7 @@ mod tests {
             permissions: HashSet::from([Permission::IngestLogs]),
             agent_id: None,
             hostname: None,
+            telemetry_apps: Vec::new(),
         };
         assert!(principal.require(Permission::IngestLogs).is_ok());
         assert!(principal.require(Permission::IngestMetrics).is_err());

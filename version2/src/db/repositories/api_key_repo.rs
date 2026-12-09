@@ -22,6 +22,8 @@ pub struct ApiKeyRow {
     pub key_id: String,
     pub agent_id: Option<String>,
     pub hostname: Option<String>,
+    /// Apps this key may relay telemetry for (empty = none).
+    pub telemetry_apps: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
@@ -44,6 +46,8 @@ pub struct InsertApiKey {
     pub key_id: String,
     pub agent_id: Option<String>,
     pub hostname: Option<String>,
+    /// Apps this key may relay telemetry for (empty = none).
+    pub telemetry_apps: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -63,10 +67,11 @@ impl ApiKeyRepository {
     /// Database failure.
     pub async fn create(&self, key: &InsertApiKey) -> Result<ApiKeyRow, SentinelError> {
         let row = sqlx::query_as::<_, ApiKeyRow>(
-            r"INSERT INTO api_keys (name, hash, permissions, key_id, agent_id, hostname)
-              VALUES ($1, $2, $3, $4, $5, $6)
+            r"INSERT INTO api_keys
+                  (name, hash, permissions, key_id, agent_id, hostname, telemetry_apps)
+              VALUES ($1, $2, $3, $4, $5, $6, $7)
               RETURNING id, name, hash, permissions, key_id, agent_id, hostname,
-                        created_at, last_used_at, revoked_at",
+                        telemetry_apps, created_at, last_used_at, revoked_at",
         )
         .bind(&key.name)
         .bind(&key.hash)
@@ -74,6 +79,7 @@ impl ApiKeyRepository {
         .bind(&key.key_id)
         .bind(key.agent_id.as_deref())
         .bind(key.hostname.as_deref())
+        .bind(&key.telemetry_apps)
         .fetch_one(&self.pool)
         .await?;
         Ok(row)
@@ -89,7 +95,7 @@ impl ApiKeyRepository {
     ) -> Result<Option<ApiKeyRow>, SentinelError> {
         let row = sqlx::query_as::<_, ApiKeyRow>(
             r"SELECT id, name, hash, permissions, key_id, agent_id, hostname,
-                      created_at, last_used_at, revoked_at
+                      telemetry_apps, created_at, last_used_at, revoked_at
                FROM api_keys
                WHERE key_id = $1 AND revoked_at IS NULL",
         )
@@ -125,13 +131,39 @@ impl ApiKeyRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Lets an active agent key relay telemetry for `apps` (replacing its
+    /// list) and grants `ingest:telemetry`. Returns `false` when no active
+    /// agent key has that `key_id`.
+    ///
+    /// # Errors
+    /// Database failure.
+    pub async fn set_telemetry_apps(
+        &self,
+        key_id: &str,
+        apps: &[String],
+    ) -> Result<bool, SentinelError> {
+        let result = sqlx::query(
+            r"UPDATE api_keys
+              SET telemetry_apps = $2,
+                  permissions = CASE WHEN 'ingest:telemetry' = ANY(permissions)
+                                     THEN permissions
+                                     ELSE array_append(permissions, 'ingest:telemetry') END
+              WHERE key_id = $1 AND revoked_at IS NULL AND agent_id IS NOT NULL",
+        )
+        .bind(key_id)
+        .bind(apps)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Lists keys for management purposes. Never returns the hash.
     ///
     /// # Errors
     /// Database failure.
     pub async fn list(&self) -> Result<Vec<ApiKeySummary>, SentinelError> {
         let rows = sqlx::query_as::<_, ApiKeySummary>(
-            r"SELECT key_id, name, agent_id, hostname, permissions,
+            r"SELECT key_id, name, agent_id, hostname, permissions, telemetry_apps,
                       created_at, last_used_at, revoked_at
                FROM api_keys ORDER BY created_at DESC",
         )
@@ -149,6 +181,7 @@ pub struct ApiKeySummary {
     pub agent_id: Option<String>,
     pub hostname: Option<String>,
     pub permissions: Vec<String>,
+    pub telemetry_apps: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
@@ -165,6 +198,7 @@ mod tests {
             name: "test".into(),
             hash: "hash".into(),
             permissions: vec![],
+            telemetry_apps: vec![],
             key_id: "a1b2c3d4".into(),
             agent_id: Some("ecom-01".into()),
             hostname: Some("ecom-vps".into()),
