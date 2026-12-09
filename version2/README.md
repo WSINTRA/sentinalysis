@@ -49,7 +49,8 @@ Exactly one of `--hub` / `--daemon` is required (or the `hub-key` subcommand).
 means defaults).
 
 For a production install (Postgres, systemd units, certbot, keys, Docker log
-access, troubleshooting) see [DEPLOY.md](DEPLOY.md).
+access, troubleshooting) see [DEPLOY.md](DEPLOY.md). The step-by-step order for the
+formasimplex hub and the Chore-A-Gry daemon is [RUNBOOK.md](RUNBOOK.md).
 
 ## TLS
 

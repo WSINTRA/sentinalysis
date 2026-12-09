@@ -18,6 +18,12 @@ in [`deploy/systemd/`](deploy/systemd).
 
 ## 1. Build
 
+Build on Linux for the servers' architecture (a macOS build will not run on
+them). It needs Rust 1.85 or newer (edition 2024), `build-essential` and
+`pkg-config`, and protoc 3.15 or newer (`protobuf-compiler`; check
+`protoc --version`, or set `PROTOC` to a release binary). For the
+formasimplex/Chore-A-Gry setup, [RUNBOOK.md](RUNBOOK.md) is the whole order.
+
 ```bash
 cargo build --release
 sudo install -m 0755 target/release/sentinel /usr/local/bin/sentinel
@@ -618,7 +624,8 @@ daemon:
 Restart the daemon and look for `telemetry beacon route listening`.
 
 **Request budget.** Telemetry adds at most one `SendTelemetry` per
-`flush_interval_secs` (30 s), and only when events are waiting. That is two
+`flush_interval_secs` (30 s), and only when events are waiting or a counter
+moved (a refused beacon is reported even when nothing else is sent). That is two
 calls a minute on top of the roughly 14 from metrics and logs, under the
 hub's 20 per minute per address. Do not set the flush interval below 15
 seconds. While the hub is away, events wait in memory (up to `buffer_max`,
