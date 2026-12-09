@@ -25,6 +25,16 @@ pub struct Config {
 pub struct LogWatchingConfig {
     pub directories: Vec<LogDirectoryConfig>,
     pub files: Vec<PathBuf>,
+    /// File-name globs never tailed, even when a directory pattern or the
+    /// `files` list would match (e.g. `choreagry.com-*` on a shared host:
+    /// another site's visitors are not this daemon's business).
+    #[serde(default)]
+    pub exclude_files: Vec<String>,
+    /// Virtual hosts whose lines are dropped before anything is parsed
+    /// into an entry or forwarded (for a shared access log that mixes
+    /// vhosts). Compared case-insensitively.
+    #[serde(default)]
+    pub exclude_vhosts: Vec<String>,
 }
 
 /// Default watch targets: every nginx vhost access log plus the system
@@ -37,6 +47,8 @@ impl Default for LogWatchingConfig {
                 pattern: "*.log".to_string(),
             }],
             files: vec![PathBuf::from("/var/log/auth.log")],
+            exclude_files: Vec::new(),
+            exclude_vhosts: Vec::new(),
         }
     }
 }
@@ -424,6 +436,18 @@ noise_filter:
         assert!(config.daemon.enabled);
         assert_eq!(config.log_watching, LogWatchingConfig::default());
         assert_eq!(config.noise_filter, NoiseFilterConfig::default());
+    }
+
+    /// Exclusions parse and default to empty.
+    #[test]
+    fn test_log_watching_exclusions_parse() {
+        let yaml = "log_watching:\n  directories: []\n  files: []\n  exclude_files: [\"choreagry.com-*\"]\n  exclude_vhosts: [choreagry.com]\n";
+        let mut file = NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, yaml.as_bytes()).unwrap();
+        let config = Config::load(file.path().to_str().unwrap()).unwrap();
+        assert_eq!(config.log_watching.exclude_files, vec!["choreagry.com-*"]);
+        assert_eq!(config.log_watching.exclude_vhosts, vec!["choreagry.com"]);
+        assert!(LogWatchingConfig::default().exclude_files.is_empty());
     }
 
     /// Daemon section: `logs_enabled` opt-in for host logs.

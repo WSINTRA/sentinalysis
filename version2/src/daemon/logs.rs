@@ -158,12 +158,15 @@ impl LogSink for GrpcSink {
 #[must_use]
 pub fn build_agent_pipeline(config: &Config) -> (Arc<Pipeline>, Arc<AgentServiceResolver>) {
     let resolver = Arc::new(AgentServiceResolver::new());
-    let pipeline = Arc::new(Pipeline::new(
-        ParserRegistry::default_registry(),
-        Arc::new(NoiseFilter::from_config(&config.noise_filter)),
-        Arc::new(Classifier::new()),
-        resolver.clone(),
-    ));
+    let pipeline = Arc::new(
+        Pipeline::new(
+            ParserRegistry::default_registry(),
+            Arc::new(NoiseFilter::from_config(&config.noise_filter)),
+            Arc::new(Classifier::new()),
+            resolver.clone(),
+        )
+        .with_excluded_vhosts(&config.log_watching.exclude_vhosts),
+    );
     (pipeline, resolver)
 }
 

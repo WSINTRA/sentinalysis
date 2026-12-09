@@ -146,6 +146,8 @@ pub struct Pipeline {
     filter: Arc<NoiseFilter>,
     classifier: Arc<Classifier>,
     services: Arc<dyn ServiceResolver>,
+    /// Lowercased vhosts whose lines are dropped (`log_watching.exclude_vhosts`).
+    excluded_vhosts: Vec<String>,
 }
 
 impl Pipeline {
@@ -161,7 +163,20 @@ impl Pipeline {
             filter,
             classifier,
             services,
+            excluded_vhosts: Vec::new(),
         }
+    }
+
+    /// Drops every line whose virtual host (from the file name or the
+    /// `$host` field) is one of `vhosts`, before it becomes an entry.
+    #[must_use]
+    pub fn with_excluded_vhosts(mut self, vhosts: &[String]) -> Self {
+        self.excluded_vhosts = vhosts.iter().map(|v| v.to_ascii_lowercase()).collect();
+        self
+    }
+
+    fn is_excluded_vhost(&self, vhost: Option<&str>) -> bool {
+        vhost.is_some_and(|v| self.excluded_vhosts.contains(&v.to_ascii_lowercase()))
     }
 
     /// Process one line through parse → filter → classify → insert model.
@@ -188,6 +203,11 @@ impl Pipeline {
             let Some(entry) = parsed else {
                 return Ok(None);
             };
+            if self.is_excluded_vhost(vhost_from_file_path(&line.file_path).as_deref())
+                || self.is_excluded_vhost(entry.metadata.virtual_host.as_deref())
+            {
+                return Ok(None);
+            }
 
             let filter_result = self.filter.evaluate(&entry);
             let threat = self.classifier.classify(&entry);
@@ -308,6 +328,24 @@ mod tests {
         assert!(entry.service_id.is_some());
         assert_eq!(entry.threat_level, "none");
         assert!(entry.threat_categories.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_excluded_vhost_lines_are_dropped() {
+        let p = pipeline().with_excluded_vhosts(&["ChoreAGry.com".to_string()]);
+        let line = "203.0.113.5 - - [01/Jan/2025:00:00:00 +0000] \"GET / HTTP/1.1\" 200 15 \"-\" \"Mozilla/5.0\" \"choreagry.com\" 0.1";
+        // By file name ...
+        let by_file = tail_line("choreagry.com-access.log", line);
+        assert!(p.process_line(&by_file).await.unwrap().is_none());
+        // ... and by the $host field in a shared log.
+        let by_host = tail_line("access.log", line);
+        assert!(p.process_line(&by_host).await.unwrap().is_none());
+        // Other vhosts are untouched.
+        let other = tail_line(
+            "newglobalware.com-access.log",
+            &line.replace("\"choreagry.com\"", "\"newglobalware.com\""),
+        );
+        assert!(p.process_line(&other).await.unwrap().is_some());
     }
 
     #[tokio::test]
