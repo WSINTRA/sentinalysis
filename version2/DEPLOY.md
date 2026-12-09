@@ -7,6 +7,9 @@ Two kinds of machine:
 | **Hub** (one) | `sentinel --hub` | Postgres, an open gRPC port, a TLS certificate |
 | **Monitored host** (many) | `sentinel --daemon` | Read access to local logs, network path to the hub, an API key |
 
+A daemon can also relay anonymous telemetry from a web app on its server
+(section 7).
+
 The hub is passive. Until a daemon is running and holding a valid key, nothing
 is reported. Daemons need no database.
 
@@ -359,3 +362,320 @@ The hardening options in the unit files (`ProtectSystem=strict`,
 `SystemCallFilter`, empty capability set, and so on) are conservative presets.
 If a service fails to start after an OS change, `journalctl -u <unit>` shows
 which restriction blocked it; relax that one line rather than removing them all.
+
+## 7. App telemetry (web app beacons)
+
+Besides logs and metrics, a daemon can relay anonymous product telemetry from
+a web app on its server. The first app is the browser game Chore-A-Gry. The
+page posts small JSON beacons to its own site; nginx hands them to the
+daemon on loopback; the daemon checks them, turns the visitor's address
+into a same-day hash, drops the address and user agent, and forwards the
+events to the hub. The hub stores them in `telemetry_events` and serves a
+read API and a dashboard. The page side is in
+[`docs/telemetry-client.md`](docs/telemetry-client.md).
+
+```text
+browser ──POST https://choreagry.com/api/beacon──▶ nginx (172.238.218.13)
+        ──▶ daemon 127.0.0.1:9100  (origin, size, rate, bot flag, visitor hash; IP + UA dropped)
+        ──gRPC/TLS SendTelemetry──▶ hub sentinalysis.formasimplex.com:50051 (139.162.243.48)
+        ──▶ Postgres telemetry_events ──▶ https://sentinalysis.formasimplex.com/dashboard
+```
+
+The layout this section sets up:
+
+| Machine | Runs |
+|---|---|
+| formasimplex.com Linode, 139.162.243.48 | Postgres, `sentinel --hub` (gRPC with TLS on :50051, HTTP on 127.0.0.1:8080), nginx serving `sentinalysis.formasimplex.com` |
+| 172.238.218.13 | nginx for newglobalware.com and choreagry.com, one `sentinel --daemon` doing both jobs |
+
+### 7.1 Privacy rules this setup keeps
+
+- **The daemon never reads Chore-A-Gry's nginx logs.** `log_watching.exclude_files`
+  skips `choreagry.com-*` files whatever the directory pattern says, and
+  `exclude_vhosts` drops any line whose `$host` is choreagry.com in a shared
+  log. (choreagry.com has access logs off today; the exclusion keeps it that
+  way if someone turns them on.) The example config has both.
+- **The two data sets never mix.** newglobalware's access-log lines (with
+  client IPs) go to `log_entries` through the log pipeline. Beacons go to
+  `telemetry_events` through the beacon route. Different code paths,
+  different tables, no join. The visitor-hash salt lives only in the beacon
+  route; the log pipeline never sees it, and no log IP is ever hashed.
+- **No address or user agent leaves the game server.** The beacon route reads
+  the address once for the rate limiter (an in-memory key) and the visitor
+  hash, and reads the user agent once for the browser and OS family. Neither
+  is logged, stored or forwarded. The gRPC messages have no field that could
+  hold them.
+- **Visitor hashes cannot be linked across days.** The salt is random, held
+  only in memory and replaced at UTC midnight. A daemon restart starts a new
+  salt, so a returning visitor may be counted twice that day.
+- **Retention:** `hub.telemetry_retention_days` (default 90), pruned by the
+  same daily job as logs.
+
+### 7.2 Hub: DNS, TLS, HTTP
+
+**DNS.** Add an A record `sentinalysis.formasimplex.com → 139.162.243.48`
+(there is none yet). Everything below needs it.
+
+**Certificate.** nginx on the Linode already owns port 80, so issue with the
+nginx plugin rather than `--standalone`:
+
+```bash
+sudo certbot certonly --nginx -d sentinalysis.formasimplex.com
+```
+
+**gRPC over the internet with TLS.** The daemon on 172.238.218.13 reaches the
+hub over the public internet, so gRPC must be TLS (the hub refuses a public
+plaintext bind, and the daemon refuses to send its key in plaintext). Two
+ways; pick one.
+
+*Option A (recommended): the hub serves TLS itself.* Use the deploy hook from
+section 2.4 with `D=/etc/letsencrypt/live/sentinalysis.formasimplex.com`, then:
+
+```yaml
+hub:
+  grpc_host: 0.0.0.0
+  grpc_port: 50051
+  tls:
+    enabled: true
+    cert: /etc/sentinel/tls/fullchain.pem
+    key: /etc/sentinel/tls/privkey.pem
+```
+
+Open the port to the daemon's server only:
+
+```bash
+sudo ufw allow from 172.238.218.13 to any port 50051 proto tcp
+```
+
+The hub sees each daemon's own address, so each gets its own request budget.
+
+*Option B: nginx terminates TLS and proxies gRPC.* The hub stays on loopback
+in plaintext (the bind guard allows loopback), and nginx does TLS with the
+same certificate:
+
+```nginx
+server {
+    listen 50051 ssl;
+    http2 on;
+    server_name sentinalysis.formasimplex.com;
+    ssl_certificate     /etc/letsencrypt/live/sentinalysis.formasimplex.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/sentinalysis.formasimplex.com/privkey.pem;
+    allow 172.238.218.13;
+    deny all;
+    location / {
+        grpc_pass grpc://127.0.0.1:50052;
+        grpc_read_timeout 60s;
+    }
+}
+```
+
+```yaml
+hub:
+  grpc_host: 127.0.0.1
+  grpc_port: 50052
+  tls:
+    enabled: false
+```
+
+With option B the hub sees every daemon as 127.0.0.1, so **all daemons share
+one 20 requests/minute budget**. That is fine for the one daemon here, but not
+for several. Certificate renewals need only an nginx reload, with no hub
+restart.
+
+**HTTP (read API and dashboard).** The hub's HTTP side has no TLS of its own
+and refuses a non-loopback bind. Enable it on loopback and put it behind nginx:
+
+```yaml
+hub:
+  telemetry_retention_days: 90
+  http:
+    enabled: true
+    host: 127.0.0.1
+    port: 8080
+    public_url: https://sentinalysis.formasimplex.com
+```
+
+```nginx
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name sentinalysis.formasimplex.com;
+    ssl_certificate     /etc/letsencrypt/live/sentinalysis.formasimplex.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/sentinalysis.formasimplex.com/privkey.pem;
+    access_log off;                      # dashboard users are not monitored traffic
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;   # per-caller auth budget
+    }
+}
+server {
+    listen 80;
+    server_name sentinalysis.formasimplex.com;
+    return 301 https://$host$request_uri;
+}
+```
+
+Restart the hub and look for `hub HTTP listening http=127.0.0.1:8080`.
+
+### 7.3 Keys
+
+The daemon key must be allowed each app it relays. The app name in a beacon
+is data, not identity: the hub stores events only for apps on the key row,
+and drops and counts the rest (`app_not_allowed` on the status panel).
+
+New daemon key for 172.238.218.13:
+
+```bash
+sudo -u sentinel bash -c 'set -a; . /etc/sentinel/hub.env; \
+  sentinel hub-key create newglobalware-vps --hostname 172.238.218.13 --telemetry-app choreagry'
+```
+
+If the server already has a key, grant it instead (existing keys lack
+`ingest:telemetry`, and their allowlist is empty):
+
+```bash
+sudo -u sentinel bash -c 'set -a; . /etc/sentinel/hub.env; \
+  sentinel hub-key allow-telemetry <key_id> choreagry'
+```
+
+`allow-telemetry` replaces the list, so name every app (for example
+`choreagry newglobalware` later). It takes effect within 60 seconds.
+
+A reader key for the dashboard and API (it can read telemetry and nothing
+else, and ingest nothing):
+
+```bash
+sudo -u sentinel bash -c 'set -a; . /etc/sentinel/hub.env; sentinel hub-key create-reader dashboard'
+```
+
+### 7.4 The game server (172.238.218.13)
+
+**nginx.** One nginx serves both sites. newglobalware keeps its access logs
+in `sentinel_combined` format for the daemon; choreagry.com gets the beacon
+location and no access log:
+
+```nginx
+server {
+    server_name newglobalware.com www.newglobalware.com;
+    access_log /var/log/nginx/newglobalware.com-access.log sentinel_combined;
+    error_log  /var/log/nginx/newglobalware.com-error.log;
+    # ... the site as today
+}
+
+server {
+    server_name choreagry.com www.choreagry.com;
+    access_log off;                       # the game is measured by its beacons only
+    # ... the game as today
+
+    location = /api/beacon {
+        limit_except POST { deny all; }
+        client_max_body_size 8k;
+        proxy_pass http://127.0.0.1:9100/v1/telemetry/choreagry;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header X-Real-IP $remote_addr;   # overwrites anything the client sent
+        proxy_set_header Host $host;
+    }
+}
+```
+
+The `Origin` and `User-Agent` headers pass through unchanged. If a CDN sits
+in front, restore the visitor address with the `real_ip` module first;
+otherwise every visitor looks like the CDN.
+
+Do **not** open port 9100 in the firewall. The daemon refuses to bind the
+beacon route to anything but loopback or Tailscale.
+
+**Daemon config** (`/etc/sentinel/daemon.yaml`) for both jobs:
+
+```yaml
+log_watching:
+  directories:
+    - path: /var/log/nginx
+      pattern: "*-access.log"
+  files:
+    - /var/log/auth.log
+  exclude_files: ["choreagry.com-*", "www.choreagry.com-*"]
+  exclude_vhosts: [choreagry.com, www.choreagry.com]
+
+daemon:
+  enabled: true
+  hub_addr: https://sentinalysis.formasimplex.com:50051
+  logs_enabled: true             # newglobalware: host metrics, nginx + auth logs, threats
+  metrics_interval_secs: 30
+  log_flush_interval_secs: 5
+  containers: []                 # list newglobalware's Docker containers if wanted
+  telemetry:                     # choreagry: the beacon route
+    enabled: true
+    listen: 127.0.0.1:9100
+    apps:
+      - name: choreagry
+        origins: ["https://choreagry.com", "https://www.choreagry.com"]
+    flush_interval_secs: 30
+```
+
+Restart the daemon and look for `telemetry beacon route listening`.
+
+**Request budget.** Telemetry adds at most one `SendTelemetry` per
+`flush_interval_secs` (30 s), and only when events are waiting. That is two
+calls a minute on top of the roughly 14 from metrics and logs, under the
+hub's 20 per minute per address. Do not set the flush interval below 15
+seconds. While the hub is away, events wait in memory (up to `buffer_max`,
+default 10,000; the oldest drop beyond that and are counted). A failed batch
+is retried at the next tick. A batch the hub refuses as invalid or not
+allowed is dropped, not retried.
+
+**Same host.** If the hub and the app ever share a server, point
+`hub_addr` at `127.0.0.1:50051` (no TLS needed on loopback) and keep
+everything else the same.
+
+### 7.5 Verify
+
+From anywhere, a beacon through the real path (expect `204`):
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://choreagry.com/api/beacon \
+  -H 'Origin: https://choreagry.com' -H 'Content-Type: text/plain' \
+  -A 'Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.0' \
+  --data '{"v":1,"sid":"deploycheck01","seq":0,"ver":"check","t":10,"evs":[{"k":"start","t":5}]}'
+```
+
+The wrong origin gets `403`, a bad body `400`, too many beacons `429`.
+Within 30 seconds the event is on the hub:
+
+```bash
+curl -s -u "me:snt_<reader key>" \
+  'https://sentinalysis.formasimplex.com/api/v1/telemetry/insights?app=choreagry&days=1' | head -c 300
+```
+
+Then open `https://sentinalysis.formasimplex.com/dashboard`. The browser asks
+for a password: any user name, with the reader key as the password. The
+"Hub and daemons" panel shows each daemon's last forward and its edge
+counters (beacons accepted, refused by reason, events dropped).
+
+Read API (all need a `read:telemetry` key as `X-API-KEY`, `Bearer`, or the
+Basic password):
+
+| Route | Gives |
+|---|---|
+| `GET /api/v1/health` | `{"status":"ok"}`, no key needed |
+| `GET /api/v1/telemetry/apps` | apps with data |
+| `GET /api/v1/telemetry/insights?app=choreagry&days=7` | the whole insights document; or `from=2026-12-01&to=2026-12-07` (UTC dates, inclusive), up to 366 days |
+| `GET /api/v1/hub/status` | ingest counters since the hub started, per daemon |
+
+Insights exclude bot-flagged events, except the `bot_sessions` count.
+`visitor_days` sums each day's unique visitors: hashes from different days
+cannot be matched, so there is no unique-visitor count over a whole window.
+
+### 7.6 Troubleshooting telemetry
+
+| Symptom | Likely cause |
+|---------|--------------|
+| Daemon exits: `daemon.telemetry.listen ... must be loopback` | The beacon route must not face the internet. Bind 127.0.0.1 and proxy with nginx. |
+| Daemon exits: `cannot bind daemon.telemetry.listen` | Port 9100 is taken; pick another and change `proxy_pass`. |
+| Beacons get `403` | `Origin` not exactly one of the app's `origins` (scheme, host, no trailing slash, `www.` listed separately). |
+| Beacons `204` but nothing on the hub | The key lacks the app: `app_not_allowed` on the status panel, and a hub warning. Run `hub-key allow-telemetry`. |
+| Daemon logs `hub refused telemetry batch; dropped` | The key lacks `ingest:telemetry`. |
+| Every visitor counts as the same person, or everyone gets `429` | nginx is not setting `X-Real-IP`, or a CDN hides the address (use `real_ip`). |
+| Dashboard keeps asking for a password | Wrong key, or it is not a reader key (`403` means a valid key without `read:telemetry`). |

@@ -307,3 +307,16 @@ async fn test_beacon_config_refuses_public_listen() {
     c.apps.clear();
     assert!(c.validate().is_err());
 }
+
+#[actix_web::test]
+async fn test_example_config_excludes_choreagry_logs_and_validates() {
+    let config = sentinel::config::Config::load("config.example.yaml").unwrap();
+    let watch = &config.log_watching;
+    assert!(watch.exclude_files.iter().any(|p| p == "choreagry.com-*"));
+    assert!(watch.exclude_vhosts.iter().any(|v| v == "choreagry.com"));
+    let mut beacon = config.daemon.telemetry.clone();
+    assert!(!beacon.enabled, "off unless asked for");
+    beacon.enabled = true;
+    assert!(beacon.validate().is_ok());
+    assert!(config.hub.http.validate_bind_security().is_ok());
+}

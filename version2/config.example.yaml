@@ -5,6 +5,14 @@ hub:
   grpc_port: 50051
   retention_days: 90
   metrics_retention_days: 30
+  telemetry_retention_days: 90   # app telemetry events; 0 disables pruning
+  # Telemetry read API + dashboard. Plain HTTP: loopback only (Tailscale
+  # warns); nginx terminates TLS in front (DEPLOY.md section 7).
+  http:
+    enabled: false
+    host: 127.0.0.1
+    port: 8080
+    public_url: https://sentinalysis.formasimplex.com
   # Serve TLS (PEM files, e.g. from certbot). Restart the hub after renewal.
   tls:
     enabled: false
@@ -22,6 +30,21 @@ daemon:
   logs_enabled: true
   containers: []         # Docker container names to tail
   metrics_interval_secs: 30
+  # App telemetry beacon route (DEPLOY.md section 7). nginx on this server
+  # proxies the app's same-origin /api/beacon here. The daemon's key must
+  # list each app (hub-key create --telemetry-app / allow-telemetry).
+  telemetry:
+    enabled: false
+    listen: 127.0.0.1:9100     # loopback (or Tailscale) only; never public
+    apps:
+      - name: choreagry
+        origins: ["https://choreagry.com", "https://www.choreagry.com"]
+    max_body_bytes: 8192
+    rate_per_minute: 30        # beacons per visitor address (kept in memory only)
+    trust_x_real_ip: true      # nginx sets X-Real-IP
+    flush_interval_secs: 30    # one SendTelemetry per tick at most (hub budget)
+    batch_size: 500
+    buffer_max: 10000
 
 log_watching:
   directories:
@@ -29,3 +52,8 @@ log_watching:
       pattern: "*-access.log"   # skip error logs (not access-log format)
   files:
     - /var/log/auth.log
+  # Never read these, even when a pattern above matches: another site's
+  # visitors are not this daemon's business. Chore-A-Gry shares a server
+  # with newglobalware and is measured only by its anonymous beacons.
+  exclude_files: ["choreagry.com-*", "www.choreagry.com-*"]
+  exclude_vhosts: [choreagry.com, www.choreagry.com]

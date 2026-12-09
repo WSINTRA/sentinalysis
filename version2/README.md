@@ -10,11 +10,18 @@ reports to it. Nothing is reported unless a daemon is running.
 ```
 
 - **Hub** (`--hub`): gRPC ingestion, API-key auth, Postgres storage, daily
-  retention. Passive; no REST API or dashboard.
+  retention. Passive. Its only web side is the optional app-telemetry read
+  API and dashboard (`hub.http`, loopback behind nginx).
 - **Daemon** (`--daemon`): tails local logs (nginx access, auth.log), parses,
   filters noise, classifies threats, and forwards structured entries, system
   metrics and Docker container logs. No local database.
-- **`hub-key`**: create / list / revoke agent API keys.
+- **App telemetry** (optional): the daemon's loopback beacon route takes
+  anonymous beacons from a web app on its server (proxied by nginx), drops the
+  visitor's address and user agent after a same-day hash, and relays the
+  events with `SendTelemetry`. See DEPLOY.md section 7 and
+  [`docs/telemetry-client.md`](docs/telemetry-client.md).
+- **`hub-key`**: create / list / revoke agent API keys; `--telemetry-app`,
+  `allow-telemetry` and `create-reader` for app telemetry.
 
 Identity is the API key: the hub reads `agent_id`/`hostname` from the key row.
 The wire protocol (`proto/sentinel.proto`) carries no identity fields.
@@ -75,10 +82,11 @@ certificates (mTLS) are not supported; the API key is the identity.
 
 ```
 proto/sentinel.proto   gRPC contract
-migrations/            single consolidated schema (5 tables)
+migrations/            consolidated schema + telemetry_events
 src/log_scanner/       tailer, parsers, filter, classifier, pipeline
-src/hub/               grpc, auth, validate, retention, keys_cli
-src/daemon/            forwarding client, host logs, metrics, Docker logs
+src/telemetry/         beacon envelope, UA families, day-salted visitor hash
+src/hub/               grpc, auth, validate, retention, keys_cli, http + dashboard
+src/daemon/            forwarding client, host logs, metrics, Docker logs, beacon route
 src/db/                pool + repositories
 deploy/                systemd units and env example (see DEPLOY.md)
 ```
@@ -95,4 +103,13 @@ dashboard/app key roles. Keys are now agent-only.
 cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-Four tailer tests are ignored on macOS (FSEvents timing).
+Four tailer tests are ignored on macOS (FSEvents timing). The Postgres tests in
+`tests/telemetry_pg.rs` run only with `SENTINEL_TEST_DATABASE_URL` set to a
+disposable database (they apply the migrations to it):
+
+```bash
+SENTINEL_TEST_DATABASE_URL=postgresql://localhost/sentinel_test cargo test
+```
+
+CI (`.github/workflows/ci.yml`) builds and tests the v1 workspace at the
+repository root only; run the commands above for `version2/` by hand.

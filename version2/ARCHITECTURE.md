@@ -224,10 +224,17 @@ FROM log_entries ORDER BY timestamp DESC LIMIT 10;
 
 v2 is deliberately stripped down (see the "Differences from v1" section in
 `README.md`: removed TUI, REST + React dashboard, local-DB daemon, the separate
-agent, service tracking, PID files). **There is no web UI or alerting.** The
-two servers give you a central Postgres that accumulates threat-classified logs
-+ metrics from the monitored host; you query it directly. If you were expecting
-a dashboard, that is in the v1 project (the parent directory), not in `version2`.
+agent, service tracking, PID files). **There is no web UI for logs or
+alerting.** The two servers give you a central Postgres that accumulates
+threat-classified logs + metrics from the monitored host; you query it
+directly. If you were expecting a log dashboard, that is in the v1 project (the
+parent directory), not in `version2`.
+
+The one exception is **app telemetry**: anonymous beacons from a web app,
+relayed by the daemon's loopback beacon route, stored in `telemetry_events`
+(apart from `log_entries`; nothing joins them), and read through the hub's
+optional HTTP side (`/api/v1/telemetry/*`, `/dashboard`). DEPLOY.md section 7
+has the setup; `docs/telemetry-client.md` the page side.
 
 ## Supporting source files
 
@@ -247,5 +254,10 @@ a dashboard, that is in the v1 project (the parent directory), not in `version2`
   `classifier/mod.rs`
 - Tailing & rotation: `src/log_scanner/tailer/mod.rs`
 - Defaults (intervals, buffers, batch sizes): `src/config.rs`
+- App telemetry: `src/telemetry/` (envelope, UA, visitor hash),
+  `src/daemon/beacon.rs` (beacon route + forwarding), `src/hub/grpc.rs`
+  (`send_telemetry`), `src/db/repositories/telemetry_repo.rs` (storage,
+  insights), `src/hub/http.rs` + `src/hub/dashboard/` (read API, dashboard),
+  `migrations/20261209000000_telemetry.sql`
 - Hardened units (adm group, key file, Docker ACL path):
   `deploy/systemd/sentinel-daemon.service`, `sentinel-hub.service`
