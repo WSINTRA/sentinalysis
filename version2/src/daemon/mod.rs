@@ -8,6 +8,7 @@
 //! them. Runs as a hardened non-root systemd service.
 
 pub mod batcher;
+pub mod beacon;
 pub mod docker_logs;
 pub mod logs;
 pub mod metrics;
@@ -20,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{Config, DaemonConfig};
 use crate::error::SentinelError;
 use crate::hub::pb::ingest_client::IngestClient;
-use crate::hub::pb::{LogLine, LogsRequest, MetricPoint, MetricsRequest};
+use crate::hub::pb::{LogLine, LogsRequest, MetricPoint, MetricsRequest, TelemetryRequest};
 use batcher::{BoundedBatcher, PendingLine};
 
 /// Runs the daemon until SIGINT/SIGTERM.
@@ -50,6 +51,18 @@ pub async fn run(config: Config) -> Result<(), SentinelError> {
     // then ship structured entries to the hub.
     let log_task = if daemon.logs_enabled {
         Some(logs::spawn_log_forwarding(&config, &client, &cancel)?)
+    } else {
+        None
+    };
+
+    // App telemetry: the local beacon route plus its forward task.
+    let beacon_task = if daemon.telemetry.enabled {
+        Some(beacon::spawn(
+            &daemon.telemetry,
+            &client,
+            &cancel,
+            Duration::from_secs(daemon.flush_timeout_secs.max(1)),
+        )?)
     } else {
         None
     };
@@ -99,22 +112,14 @@ pub async fn run(config: Config) -> Result<(), SentinelError> {
                         tracing::warn!("log forwarding final flush deadline hit");
                     }
                 }
+                if let Some(task) = beacon_task {
+                    // Bounded by its own flush deadline.
+                    let _ = task.await;
+                }
                 return Ok(());
             }
             _ = metrics_interval.tick() => {
-                let sample = collector.collect();
-                let point = MetricPoint {
-                    timestamp_ms: sample.timestamp_ms,
-                    cpu_percent: f64::from(sample.cpu_percent),
-                    mem_used_bytes: sample.mem_used_bytes,
-                    mem_total_bytes: sample.mem_total_bytes,
-                    disk_used_bytes: sample.disk_used_bytes,
-                    disk_total_bytes: sample.disk_total_bytes,
-                    load_1m: sample.load_1m,
-                    load_5m: sample.load_5m,
-                    net_rx_bytes_total: sample.net_rx_bytes_total,
-                    net_tx_bytes_total: sample.net_tx_bytes_total,
-                };
+                let point = metric_point(&collector.collect());
                 if let Err(e) = client.send_metrics(point).await {
                     tracing::warn!("metrics send failed: {e}");
                 }
@@ -140,6 +145,22 @@ pub async fn run(config: Config) -> Result<(), SentinelError> {
                 }
             }
         }
+    }
+}
+
+/// The wire form of one host sample.
+fn metric_point(sample: &metrics::CollectedMetrics) -> MetricPoint {
+    MetricPoint {
+        timestamp_ms: sample.timestamp_ms,
+        cpu_percent: f64::from(sample.cpu_percent),
+        mem_used_bytes: sample.mem_used_bytes,
+        mem_total_bytes: sample.mem_total_bytes,
+        disk_used_bytes: sample.disk_used_bytes,
+        disk_total_bytes: sample.disk_total_bytes,
+        load_1m: sample.load_1m,
+        load_5m: sample.load_5m,
+        net_rx_bytes_total: sample.net_rx_bytes_total,
+        net_tx_bytes_total: sample.net_tx_bytes_total,
     }
 }
 
@@ -372,6 +393,17 @@ impl HubClient {
         let request = self.decorate(request);
         let mut client = self.client.lock().await;
         client.send_logs(request).await.map(|_| ())
+    }
+
+    /// Sends a batch of relayed app-telemetry events.
+    ///
+    /// # Errors
+    /// gRPC failure.
+    #[allow(unknown_lints, clippy::result_large_err)]
+    pub async fn send_telemetry(&self, request: TelemetryRequest) -> Result<(), tonic::Status> {
+        let request = self.decorate(request);
+        let mut client = self.client.lock().await;
+        client.send_telemetry(request).await.map(|_| ())
     }
 
     /// Attaches the `x-api-key` metadata to a request.

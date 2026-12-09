@@ -140,7 +140,7 @@ impl HubConfig {
         host.parse::<IpAddr>().ok()
     }
 
-    fn is_tailscale(ip: IpAddr) -> bool {
+    pub(crate) fn is_tailscale(ip: IpAddr) -> bool {
         // CGNAT 100.64.0.0/10 — the range Tailscale assigns. (`Ipv4Addr::
         // is_shared` covers this but is still nightly-gated.)
         matches!(ip, IpAddr::V4(v4) if {
@@ -275,6 +275,113 @@ pub struct DaemonConfig {
     pub connect_timeout_secs: u64,
     /// Final flush deadline on shutdown.
     pub flush_timeout_secs: u64,
+    /// The local beacon route for app telemetry (off by default).
+    pub telemetry: BeaconConfig,
+}
+
+/// The daemon's local beacon route: nginx on the same server proxies the
+/// app's same-origin `/api/beacon` to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BeaconConfig {
+    pub enabled: bool,
+    /// Bind address; must be loopback (or Tailscale): nginx is the only
+    /// client and sets `X-Real-IP`.
+    pub listen: String,
+    /// Apps served by this route, each with its allowed page origins.
+    pub apps: Vec<BeaconAppConfig>,
+    /// Largest accepted body (bytes).
+    pub max_body_bytes: usize,
+    /// Beacons per client address per minute (address kept in memory only).
+    pub rate_per_minute: u32,
+    /// Take the client address from `X-Real-IP` (set by nginx). Off only
+    /// when the route is reached directly.
+    pub trust_x_real_ip: bool,
+    /// Forward cadence. One `SendTelemetry` per tick at most, and only with
+    /// events to send, so it costs at most 2 of the hub's 20 calls a minute.
+    pub flush_interval_secs: u64,
+    /// Events per `SendTelemetry` (the hub takes at most 500).
+    pub batch_size: usize,
+    /// Events buffered while the hub is away; the oldest drop beyond this.
+    pub buffer_max: usize,
+}
+
+/// One app on the beacon route.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BeaconAppConfig {
+    /// The app name sent to the hub (must be on the daemon key's allowlist).
+    pub name: String,
+    /// Exact `Origin` values accepted, e.g. `https://choreagry.com`.
+    pub origins: Vec<String>,
+}
+
+impl Default for BeaconConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: "127.0.0.1:9100".into(),
+            apps: Vec::new(),
+            max_body_bytes: 8 * 1024,
+            rate_per_minute: 30,
+            trust_x_real_ip: true,
+            flush_interval_secs: 30,
+            batch_size: 500,
+            buffer_max: 10_000,
+        }
+    }
+}
+
+impl BeaconConfig {
+    /// Checks the bind is private and the apps are well formed.
+    ///
+    /// # Errors
+    /// `ConfigError` naming the problem.
+    pub fn validate(&self) -> Result<std::net::SocketAddr, SentinelError> {
+        let err = |m: String| Err(SentinelError::ConfigError(m));
+        let Ok(addr) = self.listen.parse::<std::net::SocketAddr>() else {
+            return err(format!(
+                "daemon.telemetry.listen '{}' must be ip:port",
+                self.listen
+            ));
+        };
+        if !(addr.ip().is_loopback() || HubConfig::is_tailscale(addr.ip())) {
+            return err(format!(
+                "daemon.telemetry.listen '{}' must be loopback (nginx proxies to it); \
+                 the route trusts X-Real-IP and must not face the internet",
+                self.listen
+            ));
+        }
+        if self.apps.is_empty() {
+            return err("daemon.telemetry.apps is empty".into());
+        }
+        for app in &self.apps {
+            crate::hub::validate::telemetry_app(&app.name).map_err(SentinelError::ConfigError)?;
+            if app.origins.is_empty() {
+                return err(format!(
+                    "daemon.telemetry app '{}' has no origins",
+                    app.name
+                ));
+            }
+            if let Some(bad) = app.origins.iter().find(|o| {
+                !(o.starts_with("https://") || o.starts_with("http://localhost"))
+                    || o.ends_with('/')
+            }) {
+                return err(format!(
+                    "origin '{bad}' must be https://host (no trailing slash), or http://localhost:port"
+                ));
+            }
+        }
+        if self.batch_size == 0 || self.batch_size > crate::hub::validate::MAX_TELEMETRY_EVENTS {
+            return err(format!(
+                "daemon.telemetry.batch_size must be 1..={}",
+                crate::hub::validate::MAX_TELEMETRY_EVENTS
+            ));
+        }
+        if self.rate_per_minute == 0 {
+            return err("daemon.telemetry.rate_per_minute must be > 0".into());
+        }
+        Ok(addr)
+    }
 }
 
 impl Default for DaemonConfig {
@@ -292,6 +399,7 @@ impl Default for DaemonConfig {
             log_buffer_max: 10_000,
             connect_timeout_secs: 10,
             flush_timeout_secs: 5,
+            telemetry: BeaconConfig::default(),
         }
     }
 }

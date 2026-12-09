@@ -55,6 +55,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 # Rate limiting
 governor = "0.8"
+# Daemon beacon route and hub read API/dashboard (actix owns its own thread)
+actix-web = { version = "4", default-features = false, features = ["macros"] }
 
 # gRPC (hub + daemon)
 tonic = { version = "0.12", features = ["tls", "tls-native-roots"] }

@@ -1,7 +1,8 @@
-//! Bounded in-memory log buffer for the agent.
+//! Bounded in-memory buffers for the agent (Docker log lines, telemetry
+//! events).
 //!
-//! When the hub is unreachable, lines accumulate up to `log_buffer_max`;
-//! beyond that the OLDEST lines are dropped (never blocks, never grows
+//! When the hub is unreachable, items accumulate up to the configured max;
+//! beyond that the OLDEST items are dropped (never blocks, never grows
 //! unbounded) and counted so gaps are observable.
 
 use std::collections::VecDeque;
@@ -17,14 +18,14 @@ pub struct PendingLine {
 
 /// Bounded FIFO with drop-oldest overflow semantics.
 #[derive(Debug)]
-pub struct BoundedBatcher {
-    buf: VecDeque<PendingLine>,
+pub struct BoundedBatcher<T = PendingLine> {
+    buf: VecDeque<T>,
     max: usize,
     dropped_since_report: u64,
     total_dropped: u64,
 }
 
-impl BoundedBatcher {
+impl<T> BoundedBatcher<T> {
     #[must_use]
     pub fn new(max: usize) -> Self {
         Self {
@@ -35,8 +36,8 @@ impl BoundedBatcher {
         }
     }
 
-    /// Pushes a line; drops the oldest when at capacity.
-    pub fn push(&mut self, line: PendingLine) {
+    /// Pushes an item; drops the oldest when at capacity.
+    pub fn push(&mut self, line: T) {
         while self.buf.len() >= self.max {
             if self.buf.pop_front().is_some() {
                 self.dropped_since_report += 1;
@@ -46,10 +47,23 @@ impl BoundedBatcher {
         self.buf.push_back(line);
     }
 
-    /// Drains up to `n` lines for a flush.
-    pub fn drain(&mut self, n: usize) -> Vec<PendingLine> {
+    /// Drains up to `n` items for a flush.
+    pub fn drain(&mut self, n: usize) -> Vec<T> {
         let n = n.min(self.buf.len());
         self.buf.drain(..n).collect()
+    }
+
+    /// Puts a failed batch back at the front, ahead of newer items. Past
+    /// capacity the oldest (front of the batch) are dropped and counted.
+    pub fn requeue_front(&mut self, items: Vec<T>) {
+        let room = self.max.saturating_sub(self.buf.len());
+        let skip = items.len().saturating_sub(room);
+        let dropped = u64::try_from(skip).unwrap_or(u64::MAX);
+        self.dropped_since_report += dropped;
+        self.total_dropped += dropped;
+        for item in items.into_iter().skip(skip).rev() {
+            self.buf.push_front(item);
+        }
     }
 
     /// Current buffered count.
@@ -151,5 +165,24 @@ mod tests {
         batcher.push(line(1));
         batcher.push(line(2));
         assert_eq!(batcher.len(), 1);
+    }
+
+    #[test]
+    fn test_requeue_front_keeps_order_and_bounds() {
+        let mut b: BoundedBatcher<u32> = BoundedBatcher::new(5);
+        for i in 0..4 {
+            b.push(i);
+        }
+        let first = b.drain(2);
+        b.push(4);
+        b.requeue_front(first);
+        assert_eq!(b.drain(10), vec![0, 1, 2, 3, 4]);
+
+        for i in 10..14 {
+            b.push(i);
+        }
+        b.requeue_front(vec![1, 2, 3]);
+        assert_eq!(b.take_dropped(), 2);
+        assert_eq!(b.drain(10), vec![3, 10, 11, 12, 13]);
     }
 }
