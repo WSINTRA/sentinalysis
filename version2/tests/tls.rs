@@ -76,6 +76,8 @@ async fn start_tls_hub(pki: &Pki) -> (u16, CancellationToken) {
     (port, cancel)
 }
 
+// tonic::Status is the client API's error type (same allow as HubClient).
+#[allow(unknown_lints, clippy::result_large_err)]
 async fn probe(daemon: &DaemonConfig) -> Result<(), tonic::Status> {
     let channel = build_endpoint(daemon).expect("endpoint").connect_lazy();
     let mut client = IngestClient::new(channel);

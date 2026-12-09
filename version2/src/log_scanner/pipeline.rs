@@ -168,7 +168,6 @@ impl Pipeline {
     ///
     /// Returns `Ok(None)` for lines that carry no data (empty lines, or
     /// lines a parser explicitly declines).
-    #[must_use]
     // `status_code` is 3 digits and `response_time_ms` is non-negative, so
     // the signed casts below cannot wrap in practice.
     #[allow(clippy::cast_possible_wrap)]

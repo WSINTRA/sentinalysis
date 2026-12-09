@@ -94,3 +94,6 @@ missing_panics_doc = "allow"
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
+# New in clippy 1.99 (pedantic): `assert!(x.is_empty())` reads more plainly in tests than
+# the suggested `assert_eq!(x, [] as [T; 0])`.
+assert_is_empty = "allow"
