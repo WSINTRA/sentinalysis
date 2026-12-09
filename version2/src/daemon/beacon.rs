@@ -293,19 +293,20 @@ pub enum Flushed {
     Refused(usize),
 }
 
-/// Sends up to `batch_size` buffered events with the counters. Does nothing
-/// when no event waits (counters ride along with the next batch).
+/// Sends up to `batch_size` buffered events with the counters. With no
+/// event waiting it still sends the counters if any moved, so a site whose
+/// every beacon is refused (a wrong origin, say) shows on the dashboard.
 pub async fn flush_once(
     state: &BeaconState,
     sink: &impl TelemetrySink,
     batch_size: usize,
 ) -> Flushed {
     let events = state.drain(batch_size);
-    if events.is_empty() {
-        return Flushed::Nothing;
-    }
     let n = events.len();
     let edge = state.take_edge_stats();
+    if n == 0 && edge == EdgeStats::default() {
+        return Flushed::Nothing;
+    }
     let request = TelemetryRequest {
         events,
         edge: Some(edge.clone()),
@@ -324,7 +325,9 @@ pub async fn flush_once(
                 "hub refused telemetry batch; dropped (check the key's telemetry apps)"
             );
             state.restore(Vec::new(), edge);
-            state.count_dropped("hub_refused", n as u64);
+            if n > 0 {
+                state.count_dropped("hub_refused", n as u64);
+            }
             Flushed::Refused(n)
         }
         Err(status) => {

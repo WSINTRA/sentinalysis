@@ -265,6 +265,26 @@ async fn test_flush_sends_events_with_edge_counters_once() {
 }
 
 #[actix_web::test]
+async fn test_flush_reports_refusals_when_no_event_waits() {
+    // Every beacon refused (a misconfigured origin): the counters must still
+    // reach the hub, or the dashboard never shows the fault.
+    let state = web::Data::new(BeaconState::new(&config()));
+    let app = service!(state);
+    let req = post(&start()).insert_header(("origin", "https://evil.example"));
+    assert_eq!(
+        test::call_service(&app, req.to_request()).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let fake = hub(Ok(()));
+    assert_eq!(flush_once(&state, &fake, 500).await, Flushed::Sent(0));
+    assert_eq!(flush_once(&state, &fake, 500).await, Flushed::Nothing);
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].events.is_empty());
+    assert_eq!(seen[0].edge.clone().unwrap().refused["origin"], 1);
+}
+
+#[actix_web::test]
 async fn test_flush_requeues_on_transient_failure() {
     let state = filled_state().await;
     assert_eq!(
