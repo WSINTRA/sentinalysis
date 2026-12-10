@@ -25,6 +25,7 @@ use crate::hub::pb::{
 };
 use crate::hub::telemetry_stats::TelemetryStats;
 use crate::hub::validate;
+use crate::wire;
 
 /// The gRPC ingestion service. Cheap to clone; shares the auth cache.
 #[derive(Clone)]
@@ -327,10 +328,10 @@ impl Ingest for IngestService {
 
         let req = request.into_inner();
         let total = req.lines.len() + req.parsed_lines.len();
-        if total > validate::MAX_LINES_PER_REQUEST {
+        if total > wire::MAX_LINES_PER_REQUEST {
             return Err(Status::invalid_argument(format!(
                 "batch exceeds {} lines",
-                validate::MAX_LINES_PER_REQUEST
+                wire::MAX_LINES_PER_REQUEST
             )));
         }
 
@@ -443,11 +444,11 @@ impl Ingest for IngestService {
         };
 
         let req = request.into_inner();
-        if req.events.len() > validate::MAX_TELEMETRY_EVENTS {
+        if req.events.len() > wire::MAX_TELEMETRY_EVENTS {
             self.stats.reject("batch_too_large", 1);
             return Err(Status::invalid_argument(format!(
                 "batch exceeds {} events",
-                validate::MAX_TELEMETRY_EVENTS
+                wire::MAX_TELEMETRY_EVENTS
             )));
         }
 

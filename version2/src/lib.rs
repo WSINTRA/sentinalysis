@@ -8,6 +8,7 @@
 //! [`hub`], [`daemon`], and [`log_scanner`] for the respective halves of
 //! the system. [`telemetry`] holds the pure part of app telemetry
 //! (beacons from web apps), shared by the daemon's beacon route and the hub.
+//! [`wire`] holds the protocol limits both roles agree on.
 
 pub mod config;
 pub mod daemon;
@@ -15,5 +16,7 @@ pub mod db;
 pub mod error;
 pub mod hub;
 pub mod log_scanner;
+pub mod net;
 pub mod setup;
 pub mod telemetry;
+pub mod wire;

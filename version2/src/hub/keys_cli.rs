@@ -190,7 +190,7 @@ async fn allow_telemetry(
 /// App names follow the `telemetry_events.app` rule.
 fn validate_apps(apps: &[String]) -> Result<(), SentinelError> {
     for app in apps {
-        crate::hub::validate::telemetry_app(app).map_err(SentinelError::ConfigError)?;
+        crate::telemetry::validate_app_name(app).map_err(SentinelError::ConfigError)?;
     }
     Ok(())
 }

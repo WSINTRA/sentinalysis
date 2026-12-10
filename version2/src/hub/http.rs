@@ -176,7 +176,7 @@ impl InsightsQuery {
     /// # Errors
     /// A message for a bad app or window.
     pub fn window(&self, now: DateTime<Utc>) -> Result<(DateTime<Utc>, DateTime<Utc>), String> {
-        crate::hub::validate::telemetry_app(&self.app)?;
+        crate::telemetry::validate_app_name(&self.app)?;
         let (from, to) = match (self.from, self.to, self.days) {
             (Some(from), Some(to), None) => (
                 from.and_time(chrono::NaiveTime::MIN).and_utc(),

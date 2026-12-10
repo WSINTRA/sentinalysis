@@ -19,7 +19,6 @@ use crate::db::models::InsertLogEntry;
 use crate::error::SentinelError;
 use crate::hub::pb::LogsRequest;
 use crate::hub::pb::ParsedLogEntry as ProtoParsedLogEntry;
-use crate::hub::validate;
 use crate::log_scanner::classifier::Classifier;
 use crate::log_scanner::filter::NoiseFilter;
 use crate::log_scanner::pipeline::{BoxFuture, ParserRegistry, Pipeline, ServiceResolver};
@@ -190,7 +189,7 @@ pub fn spawn_log_forwarding(
     let batch_size = config
         .daemon
         .log_batch_size
-        .clamp(1, validate::MAX_LINES_PER_REQUEST);
+        .clamp(1, crate::wire::MAX_LINES_PER_REQUEST);
     let interval = std::time::Duration::from_secs(config.daemon.log_flush_interval_secs.max(1));
     let scanner = Scanner::with_cancel(pipeline, batch_size, Some(interval), cancel.clone());
     let sink = GrpcSink::new(client.clone(), resolver);

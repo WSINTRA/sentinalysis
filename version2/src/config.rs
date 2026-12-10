@@ -5,10 +5,13 @@
 //! per-section defaults.
 
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use crate::error::SentinelError;
+use crate::net;
+use crate::telemetry::validate_app_name;
+use crate::wire::MAX_TELEMETRY_EVENTS;
 
 /// `#[serde(default)]` makes partial config files valid: any omitted
 /// section falls back to its own defaults.
@@ -147,9 +150,9 @@ impl HubHttpConfig {
     /// # Errors
     /// `ConfigError` for a non-loopback, non-Tailscale host.
     pub fn validate_bind_security(&self) -> Result<(), SentinelError> {
-        match HubConfig::parse_host(&self.host) {
+        match net::parse_host(&self.host) {
             Some(ip) if ip.is_loopback() => Ok(()),
-            Some(ip) if HubConfig::is_tailscale(ip) => {
+            Some(ip) if net::is_tailscale(ip) => {
                 tracing::warn!(
                     host = %self.host,
                     "hub.http.host is a Tailscale address: plain HTTP inside WireGuard"
@@ -185,22 +188,6 @@ impl Default for HubConfig {
 }
 
 impl HubConfig {
-    fn parse_host(host: &str) -> Option<IpAddr> {
-        if host == "localhost" {
-            return Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
-        }
-        host.parse::<IpAddr>().ok()
-    }
-
-    pub(crate) fn is_tailscale(ip: IpAddr) -> bool {
-        // CGNAT 100.64.0.0/10 — the range Tailscale assigns. (`Ipv4Addr::
-        // is_shared` covers this but is still nightly-gated.)
-        matches!(ip, IpAddr::V4(v4) if {
-            let [o1, o2, ..] = v4.octets();
-            o1 == 100 && (64..=127).contains(&o2)
-        })
-    }
-
     /// Checks that an enabled TLS section can actually be used: both
     /// `cert` and `key` must name existing files. Without this the bind
     /// guard would pass on a config that cannot serve TLS.
@@ -241,7 +228,7 @@ impl HubConfig {
             return Ok(());
         }
         let host = &self.grpc_host;
-        let Some(ip) = Self::parse_host(host) else {
+        let Some(ip) = net::parse_host(host) else {
             // Unparseable host (e.g. a DNS name): allow only if it is
             // obviously loopback-ish; otherwise refuse without TLS.
             if host != "localhost" {
@@ -255,7 +242,7 @@ impl HubConfig {
         if ip.is_loopback() {
             return Ok(());
         }
-        if Self::is_tailscale(ip) {
+        if net::is_tailscale(ip) {
             tracing::warn!(
                 host = %host,
                 "hub grpc_host is a Tailscale address without TLS; transport is encrypted \
@@ -268,22 +255,6 @@ impl HubConfig {
              keys and payloads would travel in plaintext"
         )))
     }
-}
-
-/// True for hosts where plaintext is acceptable: loopback, `localhost`,
-/// or a Tailscale (`WireGuard`) address. `host` may carry a port.
-fn is_loopback_or_tailscale(host: &str) -> bool {
-    let bare = if let Ok(addr) = host.parse::<std::net::SocketAddr>() {
-        addr.ip().to_string()
-    } else if let Some((h, port)) = host.rsplit_once(':')
-        && port.chars().all(|c| c.is_ascii_digit())
-        && !h.contains(':')
-    {
-        h.to_string()
-    } else {
-        host.to_string()
-    };
-    HubConfig::parse_host(&bare).is_some_and(|ip| ip.is_loopback() || HubConfig::is_tailscale(ip))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -396,7 +367,7 @@ impl BeaconConfig {
                 self.listen
             ));
         };
-        if !(addr.ip().is_loopback() || HubConfig::is_tailscale(addr.ip())) {
+        if !(addr.ip().is_loopback() || net::is_tailscale(addr.ip())) {
             return err(format!(
                 "daemon.telemetry.listen '{}' must be loopback (nginx proxies to it); \
                  the route trusts X-Real-IP and must not face the internet",
@@ -407,7 +378,7 @@ impl BeaconConfig {
             return err("daemon.telemetry.apps is empty".into());
         }
         for app in &self.apps {
-            crate::hub::validate::telemetry_app(&app.name).map_err(SentinelError::ConfigError)?;
+            validate_app_name(&app.name).map_err(SentinelError::ConfigError)?;
             if app.origins.is_empty() {
                 return err(format!(
                     "daemon.telemetry app '{}' has no origins",
@@ -423,10 +394,9 @@ impl BeaconConfig {
                 ));
             }
         }
-        if self.batch_size == 0 || self.batch_size > crate::hub::validate::MAX_TELEMETRY_EVENTS {
+        if self.batch_size == 0 || self.batch_size > MAX_TELEMETRY_EVENTS {
             return err(format!(
-                "daemon.telemetry.batch_size must be 1..={}",
-                crate::hub::validate::MAX_TELEMETRY_EVENTS
+                "daemon.telemetry.batch_size must be 1..={MAX_TELEMETRY_EVENTS}"
             ));
         }
         if self.rate_per_minute == 0 {
@@ -476,7 +446,7 @@ impl DaemonConfig {
             .hub_addr
             .trim_start_matches("http://")
             .trim_end_matches('/');
-        if is_loopback_or_tailscale(host) {
+        if net::is_loopback_or_tailscale(host) {
             return Ok(());
         }
         Err(SentinelError::ConfigError(format!(

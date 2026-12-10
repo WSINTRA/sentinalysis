@@ -15,8 +15,6 @@ pub const MAX_SHORT_TEXT_LEN: usize = 128;
 /// Maximum `message` length for a forwarded log line (truncated
 /// server-side).
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
-/// Maximum log lines accepted per `SendLogs` request.
-pub const MAX_LINES_PER_REQUEST: usize = 1000;
 /// Maximum characters for a request path / client IP / noise reason.
 pub const MAX_PATH_LEN: usize = 2048;
 /// Accepted `level` values for forwarded parsed entries (the daemon's
@@ -184,24 +182,6 @@ pub fn sanitize_message(raw: &str) -> String {
     format!("{}…", &trimmed[..end])
 }
 
-/// Most events accepted in one `SendTelemetry` call.
-pub const MAX_TELEMETRY_EVENTS: usize = 500;
-
-fn telemetry_app_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,63}$").expect("valid regex"))
-}
-
-/// Checks a telemetry app name (`choreagry`).
-pub fn telemetry_app(value: &str) -> Result<(), String> {
-    if !telemetry_app_re().is_match(value) {
-        return Err(format!(
-            "app '{value}' must match [a-z0-9][a-z0-9._-] and be 1..=64 chars"
-        ));
-    }
-    Ok(())
-}
-
 /// Checks one relayed telemetry event against the same limits the
 /// daemon's beacon route applies (a daemon is trusted to relay, not to be
 /// correct). Never echoes label values in the error.
@@ -212,7 +192,7 @@ pub fn telemetry_event(
     use crate::telemetry::envelope::{Limits, is_valid_key, is_valid_name, is_valid_session};
     use crate::telemetry::visitor::is_valid_visitor;
     let limits = Limits::default();
-    telemetry_app(&event.app)?;
+    crate::telemetry::validate_app_name(&event.app)?;
     if !is_valid_session(&event.session) {
         return Err("bad session id".into());
     }
