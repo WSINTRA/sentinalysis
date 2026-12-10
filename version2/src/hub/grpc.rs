@@ -17,7 +17,7 @@ use crate::db::repositories::log_entry_repo::LogEntryRepository;
 use crate::db::repositories::service_repo::ServiceRepository;
 use crate::db::repositories::system_metric_repo::{InsertSystemMetric, SystemMetricRepository};
 use crate::db::repositories::telemetry_repo::{InsertTelemetryEvent, TelemetryRepository};
-use crate::hub::auth::{AuthError, AuthService, Permission, Principal};
+use crate::hub::auth::{AuthError, AuthService, Denied, Permission, Principal};
 use crate::hub::pb::ingest_server::Ingest;
 use crate::hub::pb::{
     Ack, LogLine, LogsRequest, MetricPoint, MetricsRequest, ParsedLogEntry, TelemetryEvent,
@@ -86,6 +86,12 @@ impl IngestService {
             Ok(principal) => Ok(principal),
             Err(e) => Err(auth_status(&e, &ip)),
         }
+    }
+}
+
+impl From<Denied> for Status {
+    fn from(denied: Denied) -> Self {
+        Self::permission_denied(denied.to_string())
     }
 }
 
@@ -284,14 +290,8 @@ impl Ingest for IngestService {
     ) -> Result<Response<Ack>, Status> {
         let principal = self.authorize(&request).await?;
 
-        if !principal.permissions.contains(&Permission::IngestMetrics) {
-            return Err(Status::permission_denied("key lacks ingest:metrics"));
-        }
-        let (Some(agent_id), Some(hostname)) = (&principal.agent_id, &principal.hostname) else {
-            return Err(Status::permission_denied(
-                "this key is not bound to an agent; agent keys are required for ingestion",
-            ));
-        };
+        principal.require(Permission::IngestMetrics)?;
+        let (agent_id, hostname) = principal.bound_agent()?;
 
         let point = request
             .into_inner()
@@ -317,14 +317,8 @@ impl Ingest for IngestService {
     async fn send_logs(&self, request: Request<LogsRequest>) -> Result<Response<Ack>, Status> {
         let principal = self.authorize(&request).await?;
 
-        if !principal.permissions.contains(&Permission::IngestLogs) {
-            return Err(Status::permission_denied("key lacks ingest:logs"));
-        }
-        let (Some(_agent_id), Some(hostname)) = (&principal.agent_id, &principal.hostname) else {
-            return Err(Status::permission_denied(
-                "this key is not bound to an agent; agent keys are required for ingestion",
-            ));
-        };
+        principal.require(Permission::IngestLogs)?;
+        let (_agent_id, hostname) = principal.bound_agent()?;
 
         let req = request.into_inner();
         let total = req.lines.len() + req.parsed_lines.len();
@@ -432,15 +426,15 @@ impl Ingest for IngestService {
     ) -> Result<Response<Ack>, Status> {
         let principal = self.authorize(&request).await?;
 
-        if !principal.permissions.contains(&Permission::IngestTelemetry) {
-            self.stats.reject("permission", 1);
-            return Err(Status::permission_denied("key lacks ingest:telemetry"));
-        }
-        let Some(agent_id) = &principal.agent_id else {
-            self.stats.reject("permission", 1);
-            return Err(Status::permission_denied(
-                "this key is not bound to an agent; agent keys are required for ingestion",
-            ));
+        let agent_id = match principal
+            .require(Permission::IngestTelemetry)
+            .and_then(|()| principal.bound_agent_id())
+        {
+            Ok(agent_id) => agent_id,
+            Err(denied) => {
+                self.stats.reject("permission", 1);
+                return Err(denied.into());
+            }
         };
 
         let req = request.into_inner();
@@ -456,7 +450,7 @@ impl Ingest for IngestService {
         let mut rows = Vec::with_capacity(req.events.len());
         let (mut not_allowed, mut invalid) = (0u64, 0u64);
         for event in &req.events {
-            if !principal.telemetry_apps.iter().any(|a| a == &event.app) {
+            if !principal.may_relay(&event.app) {
                 not_allowed += 1;
                 continue;
             }

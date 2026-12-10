@@ -123,7 +123,7 @@ async fn refuse_unless_reader(req: &HttpRequest, state: &HttpState) -> Option<Ht
         );
     }
     match state.auth.authenticate(&key).await {
-        Ok(principal) if principal.permissions.contains(&Permission::ReadTelemetry) => None,
+        Ok(principal) if principal.require(Permission::ReadTelemetry).is_ok() => None,
         Ok(_) => Some(
             secure(HttpResponse::Forbidden())
                 .json(serde_json::json!({ "error": "key lacks read:telemetry" })),
