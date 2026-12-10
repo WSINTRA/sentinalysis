@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>sentinalysis · app telemetry</title>
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --line: #d9d9de; --bg: #fafafa;
+          --card: #fff; --bar: #3a6fd8; --bad: #c0392b; --ok: #2e8b57; }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #ececf0; --muted: #9a9aa2; --line: #34343a; --bg: #141416; --card: #1c1c1f; --bar: #6f9cf0; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--fg); background: var(--bg); }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; margin: 0 12px 0 0; }
+  header label { color: var(--muted); }
+  select, input, button { font: inherit; padding: 3px 6px; }
+  #note { color: var(--muted); margin-left: auto; }
+  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; padding: 16px 20px; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; overflow-x: auto; }
+  section.wide { grid-column: 1 / -1; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; }
+  .tiles { display: flex; flex-wrap: wrap; gap: 24px; }
+  .tile b { display: block; font-size: 24px; font-variant-numeric: tabular-nums; }
+  .tile span { color: var(--muted); }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 3px 8px 3px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; }
+  td.n, th.n { text-align: right; }
+  td.msg { max-width: 420px; word-break: break-word; }
+  .empty { color: var(--muted); }
+  .chart { display: flex; align-items: flex-end; gap: 3px; height: 120px; margin: 4px 0 2px; }
+  .chart div { flex: 1; background: var(--bar); min-height: 1px; border-radius: 2px 2px 0 0; }
+  .axis { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; }
+  .err { color: var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>App telemetry</h1>
+  <label>App <select id="app"></select></label>
+  <label>Days <select id="days">
+    <option>1</option><option selected>7</option><option>14</option><option>30</option><option>90</option>
+  </select></label>
+  <button id="reload" type="button">Reload</button>
+  <span id="note"></span>
+</header>
+<main>
+  <section class="wide"><h2>Overview</h2><div id="totals" class="tiles"></div></section>
+  <section class="wide"><h2>Unique visitors per day</h2><div id="daily-chart"></div><div id="daily"></div></section>
+  <section><h2>Where visits come from</h2><div id="sources"></div></section>
+  <section><h2>WebGPU and loading</h2><div id="outcomes"></div></section>
+  <section class="wide"><h2>Timings and frame rate (percentiles)</h2><div id="measures"></div></section>
+  <section class="wide"><h2>Top errors</h2><div id="errors"></div></section>
+  <section><h2>Versions</h2><div id="versions"></div></section>
+  <section><h2>Browsers and systems</h2><div id="platforms"></div></section>
+  <section><h2>Milestones</h2><div id="milestones"></div></section>
+  <section><h2>Events</h2><div id="events"></div></section>
+  <section class="wide"><h2>Hub and daemons</h2><div id="hub"></div></section>
+</main>
+<script src="/dashboard.js"></script>
+</body>
+</html>

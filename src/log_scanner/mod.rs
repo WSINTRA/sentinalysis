@@ -11,5 +11,4 @@ pub mod parser;
 pub mod pipeline;
 pub mod scanner;
 pub mod source;
-pub mod source_discovery;
 pub mod tailer;

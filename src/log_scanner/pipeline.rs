@@ -14,11 +14,9 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use tracing::warn;
 use uuid::Uuid;
 
-use crate::db::models::{InsertLogEntry, InsertService};
-use crate::db::repositories::service_repo::ServiceRepository;
+use crate::db::models::InsertLogEntry;
 use crate::error::SentinelError;
 use crate::log_scanner::classifier::{Classifier, ThreatLevel, ThreatResult};
 use crate::log_scanner::filter::{FilterResult, NoiseFilter};
@@ -36,9 +34,9 @@ pub const UNIT_TYPE_NGINX_VHOST: &str = "nginx-vhost";
 /// `unit_type` stored for services derived from plain log files.
 pub const UNIT_TYPE_SYSTEM_LOG: &str = "system-log";
 
-/// Resolves a service name to a stable database ID.
+/// Resolves a service name to a stable ID.
 ///
-/// Production wires this to `ServiceRepository` (with caching); tests use
+/// The daemon wires this to its forwarding sink's resolver; tests use
 /// [`InMemoryServiceResolver`].
 pub trait ServiceResolver: Send + Sync {
     /// Return the id for `name`, creating it on first use. Returns `None`
@@ -52,68 +50,8 @@ pub trait ServiceResolver: Send + Sync {
     ) -> BoxFuture<'_, Option<Uuid>>;
 }
 
-/// [`ServiceResolver`] backed by the `services` table.
-///
-/// Resolved ids are cached in memory so that a burst of lines for the
-/// same service causes at most one `get_or_create` round-trip instead of
-/// one per line.
-#[derive(Clone)]
-pub struct DbServiceResolver {
-    repo: ServiceRepository,
-    cache: Arc<Mutex<HashMap<String, Uuid>>>,
-}
-
-impl DbServiceResolver {
-    #[must_use]
-    pub fn new(repo: ServiceRepository) -> Self {
-        Self {
-            repo,
-            cache: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-}
-
-impl ServiceResolver for DbServiceResolver {
-    fn resolve(
-        &self,
-        name: &str,
-        unit_type: &str,
-        virtual_host: Option<&str>,
-    ) -> BoxFuture<'_, Option<Uuid>> {
-        let name = name.to_string();
-        let unit_type = unit_type.to_string();
-        let virtual_host = virtual_host.map(str::to_string);
-        let cache = self.cache.clone();
-        let repo = self.repo.clone();
-
-        Box::pin(async move {
-            if let Some(&id) = cache.lock().unwrap().get(&name) {
-                return Some(id);
-            }
-
-            let service = InsertService {
-                name: name.clone(),
-                unit_type,
-                log_paths: None,
-                virtual_host,
-            };
-            match repo.get_or_create(&service).await {
-                Ok(id) => {
-                    cache.lock().unwrap().insert(name, id);
-                    Some(id)
-                }
-                // The entry is still stored, just without a service link.
-                Err(e) => {
-                    warn!("failed to get/create service '{name}': {e}");
-                    None
-                }
-            }
-        })
-    }
-}
-
 /// A `ServiceResolver` that assigns ids in memory — for tests and for
-/// tooling that must not touch the database.
+/// the daemon, which resolves services locally to names.
 #[derive(Debug, Default)]
 pub struct InMemoryServiceResolver {
     services: Arc<Mutex<HashMap<String, Uuid>>>,
@@ -202,28 +140,14 @@ impl ParserRegistry {
     }
 }
 
-/// Production pipeline wiring: the default parser registry, a noise
-/// filter built from `noise`, and DB-backed service resolution with
-/// caching.
-#[must_use]
-pub fn build_pipeline(
-    pool: sqlx::PgPool,
-    noise: &crate::config::NoiseFilterConfig,
-) -> Arc<Pipeline> {
-    Arc::new(Pipeline::new(
-        ParserRegistry::default_registry(),
-        Arc::new(NoiseFilter::from_config(noise)),
-        Arc::new(Classifier::new()),
-        Arc::new(DbServiceResolver::new(ServiceRepository::new(pool))),
-    ))
-}
-
 /// Turns `TailLine`s into `InsertLogEntry` records.
 pub struct Pipeline {
     parsers: ParserRegistry,
     filter: Arc<NoiseFilter>,
     classifier: Arc<Classifier>,
     services: Arc<dyn ServiceResolver>,
+    /// Lowercased vhosts whose lines are dropped (`log_watching.exclude_vhosts`).
+    excluded_vhosts: Vec<String>,
 }
 
 impl Pipeline {
@@ -239,14 +163,26 @@ impl Pipeline {
             filter,
             classifier,
             services,
+            excluded_vhosts: Vec::new(),
         }
+    }
+
+    /// Drops every line whose virtual host (from the file name or the
+    /// `$host` field) is one of `vhosts`, before it becomes an entry.
+    #[must_use]
+    pub fn with_excluded_vhosts(mut self, vhosts: &[String]) -> Self {
+        self.excluded_vhosts = vhosts.iter().map(|v| v.to_ascii_lowercase()).collect();
+        self
+    }
+
+    fn is_excluded_vhost(&self, vhost: Option<&str>) -> bool {
+        vhost.is_some_and(|v| self.excluded_vhosts.contains(&v.to_ascii_lowercase()))
     }
 
     /// Process one line through parse → filter → classify → insert model.
     ///
     /// Returns `Ok(None)` for lines that carry no data (empty lines, or
     /// lines a parser explicitly declines).
-    #[must_use]
     // `status_code` is 3 digits and `response_time_ms` is non-negative, so
     // the signed casts below cannot wrap in practice.
     #[allow(clippy::cast_possible_wrap)]
@@ -267,6 +203,11 @@ impl Pipeline {
             let Some(entry) = parsed else {
                 return Ok(None);
             };
+            if self.is_excluded_vhost(vhost_from_file_path(&line.file_path).as_deref())
+                || self.is_excluded_vhost(entry.metadata.virtual_host.as_deref())
+            {
+                return Ok(None);
+            }
 
             let filter_result = self.filter.evaluate(&entry);
             let threat = self.classifier.classify(&entry);
@@ -387,6 +328,24 @@ mod tests {
         assert!(entry.service_id.is_some());
         assert_eq!(entry.threat_level, "none");
         assert!(entry.threat_categories.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_excluded_vhost_lines_are_dropped() {
+        let p = pipeline().with_excluded_vhosts(&["ChoreAGry.com".to_string()]);
+        let line = "203.0.113.5 - - [01/Jan/2025:00:00:00 +0000] \"GET / HTTP/1.1\" 200 15 \"-\" \"Mozilla/5.0\" \"choreagry.com\" 0.1";
+        // By file name ...
+        let by_file = tail_line("choreagry.com-access.log", line);
+        assert!(p.process_line(&by_file).await.unwrap().is_none());
+        // ... and by the $host field in a shared log.
+        let by_host = tail_line("access.log", line);
+        assert!(p.process_line(&by_host).await.unwrap().is_none());
+        // Other vhosts are untouched.
+        let other = tail_line(
+            "newglobalware.com-access.log",
+            &line.replace("\"choreagry.com\"", "\"newglobalware.com\""),
+        );
+        assert!(p.process_line(&other).await.unwrap().is_some());
     }
 
     #[tokio::test]
@@ -552,24 +511,6 @@ mod tests {
             .await;
         assert_eq!(first, second);
         assert_eq!(first, services.id_of("svc"));
-    }
-
-    /// `build_pipeline` must produce a working pipeline even when the
-    /// database is unreachable: the entry is still stored, just without a
-    /// service link.
-    #[tokio::test]
-    async fn test_build_pipeline_works_without_live_db() {
-        let pool = sqlx::PgPool::connect_lazy("postgresql://invalid:5432/none")
-            .expect("lazy pool does not connect");
-        let p = build_pipeline(pool, &crate::config::NoiseFilterConfig::default());
-        let line = tail_line(
-            "app.example.com-access.log",
-            "10.0.0.1 - - [01/Jan/2025:00:00:00 +0000] \"GET / HTTP/1.1\" 200 15 \"-\" \"curl/8.0\" \"app.example.com\" 0.1",
-        );
-
-        let entry = p.process_line(&line).await.unwrap().unwrap();
-        assert_eq!(entry.level, "info");
-        assert!(entry.service_id.is_none(), "no service link without a DB");
     }
 
     #[test]

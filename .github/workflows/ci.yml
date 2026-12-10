@@ -14,8 +14,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The proto uses proto3 `optional` fields, which need protoc 3.15+.
+      # ubuntu-latest (24.04) ships 3.21; the version check fails loudly if
+      # the runner image ever regresses.
       - name: Install protoc (required by the build script's proto codegen)
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: |
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
+          protoc --version
+          protoc --version | awk '{ split($2, v, "."); if (v[1] < 3 || (v[1] == 3 && v[2] < 15)) exit 1 }'
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -31,26 +37,3 @@ jobs:
 
       - name: Tests
         run: cargo test
-
-  web:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      - name: Install
-        working-directory: web
-        run: npm ci
-
-      - name: Lint
-        working-directory: web
-        run: npm run lint
-
-      - name: Build
-        working-directory: web
-        run: npm run build

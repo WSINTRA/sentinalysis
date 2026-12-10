@@ -1,8 +1,7 @@
 //! Repository for hub API keys.
 //!
 //! The `api_keys` row is the single source of truth for identity and
-//! permissions: an agent key carries the trusted `agent_id`/`hostname`, an
-//! app key carries `app_name`, and a dashboard key carries neither. Lookup
+//! permissions: a key carries the trusted `agent_id`/`hostname`. Lookup
 //! goes through the indexed, public `key_id` column so authentication
 //! costs one indexed read plus one argon2 verify — never a scan.
 
@@ -23,43 +22,18 @@ pub struct ApiKeyRow {
     pub key_id: String,
     pub agent_id: Option<String>,
     pub hostname: Option<String>,
-    pub app_name: Option<String>,
+    /// Apps this key may relay telemetry for (empty = none).
+    pub telemetry_apps: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
 }
 
 impl ApiKeyRow {
-    /// The key's role, derived from its identity binding.
-    ///
-    /// The Postgres `chk_api_key_role` constraint guarantees at most one of
-    /// `agent_id`/`app_name` is set.
-    #[must_use]
-    pub fn role(&self) -> KeyRole {
-        if self.agent_id.is_some() {
-            KeyRole::Agent
-        } else if self.app_name.is_some() {
-            KeyRole::App
-        } else {
-            KeyRole::Dashboard
-        }
-    }
-
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.revoked_at.is_none()
     }
-}
-
-/// The three key roles a hub key can have.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyRole {
-    /// Bounded to one agent; may ingest metrics + logs for that agent.
-    Agent,
-    /// Bounded to one app; may ingest events under that app's name.
-    App,
-    /// Read-only dashboard access.
-    Dashboard,
 }
 
 /// Values for a new key. The caller (CLI) computes the `key_id`, the
@@ -72,7 +46,8 @@ pub struct InsertApiKey {
     pub key_id: String,
     pub agent_id: Option<String>,
     pub hostname: Option<String>,
-    pub app_name: Option<String>,
+    /// Apps this key may relay telemetry for (empty = none).
+    pub telemetry_apps: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -86,27 +61,17 @@ impl ApiKeyRepository {
         Self { pool }
     }
 
-    /// Creates a key. Enforces the one-role binding in Rust (mirroring the
-    /// Postgres `CHECK`) so a caller bug fails with a clear message.
+    /// Creates a key.
     ///
     /// # Errors
-    /// Database failure, or a role binding that is not exactly one of
-    /// agent / app / dashboard.
+    /// Database failure.
     pub async fn create(&self, key: &InsertApiKey) -> Result<ApiKeyRow, SentinelError> {
-        let role_valid = (key.agent_id.is_some() && key.app_name.is_none())
-            || (key.agent_id.is_none() && key.app_name.is_some())
-            || (key.agent_id.is_none() && key.app_name.is_none());
-        if !role_valid {
-            return Err(SentinelError::AuthError(
-                "API key must bind at most one of agent_id or app_name".into(),
-            ));
-        }
-
         let row = sqlx::query_as::<_, ApiKeyRow>(
-            r"INSERT INTO api_keys (name, hash, permissions, key_id, agent_id, hostname, app_name)
+            r"INSERT INTO api_keys
+                  (name, hash, permissions, key_id, agent_id, hostname, telemetry_apps)
               VALUES ($1, $2, $3, $4, $5, $6, $7)
-              RETURNING id, name, hash, permissions, key_id, agent_id, hostname, app_name,
-                        created_at, last_used_at, revoked_at",
+              RETURNING id, name, hash, permissions, key_id, agent_id, hostname,
+                        telemetry_apps, created_at, last_used_at, revoked_at",
         )
         .bind(&key.name)
         .bind(&key.hash)
@@ -114,7 +79,7 @@ impl ApiKeyRepository {
         .bind(&key.key_id)
         .bind(key.agent_id.as_deref())
         .bind(key.hostname.as_deref())
-        .bind(key.app_name.as_deref())
+        .bind(&key.telemetry_apps)
         .fetch_one(&self.pool)
         .await?;
         Ok(row)
@@ -129,8 +94,8 @@ impl ApiKeyRepository {
         key_id: &str,
     ) -> Result<Option<ApiKeyRow>, SentinelError> {
         let row = sqlx::query_as::<_, ApiKeyRow>(
-            r"SELECT id, name, hash, permissions, key_id, agent_id, hostname, app_name,
-                      created_at, last_used_at, revoked_at
+            r"SELECT id, name, hash, permissions, key_id, agent_id, hostname,
+                      telemetry_apps, created_at, last_used_at, revoked_at
                FROM api_keys
                WHERE key_id = $1 AND revoked_at IS NULL",
         )
@@ -166,13 +131,39 @@ impl ApiKeyRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Lets an active agent key relay telemetry for `apps` (replacing its
+    /// list) and grants `ingest:telemetry`. Returns `false` when no active
+    /// agent key has that `key_id`.
+    ///
+    /// # Errors
+    /// Database failure.
+    pub async fn set_telemetry_apps(
+        &self,
+        key_id: &str,
+        apps: &[String],
+    ) -> Result<bool, SentinelError> {
+        let result = sqlx::query(
+            r"UPDATE api_keys
+              SET telemetry_apps = $2,
+                  permissions = CASE WHEN 'ingest:telemetry' = ANY(permissions)
+                                     THEN permissions
+                                     ELSE array_append(permissions, 'ingest:telemetry') END
+              WHERE key_id = $1 AND revoked_at IS NULL AND agent_id IS NOT NULL",
+        )
+        .bind(key_id)
+        .bind(apps)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// Lists keys for management purposes. Never returns the hash.
     ///
     /// # Errors
     /// Database failure.
     pub async fn list(&self) -> Result<Vec<ApiKeySummary>, SentinelError> {
         let rows = sqlx::query_as::<_, ApiKeySummary>(
-            r"SELECT key_id, name, agent_id, hostname, app_name, permissions,
+            r"SELECT key_id, name, agent_id, hostname, permissions, telemetry_apps,
                       created_at, last_used_at, revoked_at
                FROM api_keys ORDER BY created_at DESC",
         )
@@ -189,24 +180,11 @@ pub struct ApiKeySummary {
     pub name: String,
     pub agent_id: Option<String>,
     pub hostname: Option<String>,
-    pub app_name: Option<String>,
     pub permissions: Vec<String>,
+    pub telemetry_apps: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
-}
-
-impl ApiKeySummary {
-    #[must_use]
-    pub fn role(&self) -> KeyRole {
-        if self.agent_id.is_some() {
-            KeyRole::Agent
-        } else if self.app_name.is_some() {
-            KeyRole::App
-        } else {
-            KeyRole::Dashboard
-        }
-    }
 }
 
 #[cfg(test)]
@@ -214,34 +192,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn role_from_row_bindings() {
+    fn is_active_depends_on_revocation() {
         let base = ApiKeyRow {
             id: Uuid::new_v4(),
             name: "test".into(),
             hash: "hash".into(),
             permissions: vec![],
+            telemetry_apps: vec![],
             key_id: "a1b2c3d4".into(),
-            agent_id: None,
-            hostname: None,
-            app_name: None,
+            agent_id: Some("ecom-01".into()),
+            hostname: Some("ecom-vps".into()),
             created_at: Utc::now(),
             last_used_at: None,
             revoked_at: None,
         };
-
-        let mut agent = base.clone();
-        agent.agent_id = Some("ecom-01".into());
-        agent.hostname = Some("ecom-vps".into());
-        assert_eq!(agent.role(), KeyRole::Agent);
-
-        let mut app = base.clone();
-        app.app_name = Some("globalware".into());
-        assert_eq!(app.role(), KeyRole::App);
-
-        assert_eq!(base.role(), KeyRole::Dashboard);
         assert!(base.is_active());
 
-        let mut revoked = base.clone();
+        let mut revoked = base;
         revoked.revoked_at = Some(Utc::now());
         assert!(!revoked.is_active());
     }

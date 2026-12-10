@@ -1,8 +1,13 @@
 //! `sentinel hub-key` — manage hub API keys.
 //!
 //! Keys are generated here, shown exactly once, and stored only as an
-//! argon2 hash plus the public `key_id` lookup prefix. Three roles exist:
-//! agent (identity-bound), app (identity-bound), dashboard (read-only).
+//! argon2 hash plus the public `key_id` lookup prefix. Two kinds:
+//!
+//! - **daemon keys** (`create`): bound to one agent, carrying the trusted
+//!   `agent_id`/`hostname`, the ingest permissions, and the apps the daemon
+//!   may relay telemetry for (`--telemetry-app`, or later `allow-telemetry`);
+//! - **reader keys** (`create-reader`): `read:telemetry` only, for the
+//!   dashboard and the insights API; bound to no agent, can ingest nothing.
 
 use clap::Subcommand;
 use tracing::info;
@@ -14,20 +19,31 @@ use crate::hub::auth::{Permission, generate_key, hash_key};
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum HubKeyAction {
-    /// Create a new key; prints the raw key exactly once.
+    /// Create a new agent key; prints the raw key exactly once.
     Create {
-        /// Bind an agent key to this agent id.
-        #[arg(long)]
-        agent: Option<String>,
-        /// Hostname stored with an agent key (defaults to the agent id).
+        /// The agent id this key is bound to.
+        agent: String,
+        /// Hostname stored with the key (defaults to the agent id).
         #[arg(long)]
         hostname: Option<String>,
-        /// Bind an app key to this app name.
-        #[arg(long)]
-        app: Option<String>,
-        /// Create a read-only dashboard key with this display name.
-        #[arg(long)]
-        dashboard: Option<String>,
+        /// An app this daemon may relay telemetry beacons for (repeatable);
+        /// grants `ingest:telemetry`.
+        #[arg(long = "telemetry-app")]
+        telemetry_apps: Vec<String>,
+    },
+    /// Create a dashboard / insights reader key (`read:telemetry` only).
+    CreateReader {
+        /// A name for the key (e.g. the person or tool using it).
+        name: String,
+    },
+    /// Set the apps an existing daemon key may relay telemetry for
+    /// (replaces the list; grants `ingest:telemetry`).
+    AllowTelemetry {
+        /// The 8-hex key id (the segment after `snt_`).
+        key_id: String,
+        /// App names, e.g. `choreagry`.
+        #[arg(required = true)]
+        apps: Vec<String>,
     },
     /// List keys (metadata only — secrets are never stored or shown).
     List,
@@ -36,70 +52,6 @@ pub enum HubKeyAction {
         /// The 8-hex key id (the segment after `snt_`).
         key_id: String,
     },
-}
-
-/// Role selector: exactly one must be provided.
-#[derive(Debug)]
-struct Role {
-    name: String,
-    agent_id: Option<String>,
-    hostname: Option<String>,
-    app_name: Option<String>,
-    permissions: Vec<String>,
-}
-
-impl Role {
-    fn from_action(action: &HubKeyAction) -> Result<Option<Self>, SentinelError> {
-        let HubKeyAction::Create {
-            agent,
-            hostname,
-            app,
-            dashboard,
-        } = action
-        else {
-            return Ok(None);
-        };
-
-        let chosen = [agent.is_some(), app.is_some(), dashboard.is_some()]
-            .iter()
-            .filter(|chosen| **chosen)
-            .count();
-        if chosen != 1 {
-            return Err(SentinelError::ConfigError(
-                "hub-key create requires exactly one of --agent, --app, or --dashboard".into(),
-            ));
-        }
-
-        if let Some(agent_id) = agent {
-            return Ok(Some(Self {
-                name: agent_id.clone(),
-                agent_id: Some(agent_id.clone()),
-                hostname: Some(hostname.clone().unwrap_or_else(|| agent_id.clone())),
-                app_name: None,
-                permissions: vec![
-                    Permission::IngestMetrics.as_str().into(),
-                    Permission::IngestLogs.as_str().into(),
-                ],
-            }));
-        }
-        if let Some(app_name) = app {
-            return Ok(Some(Self {
-                name: app_name.clone(),
-                agent_id: None,
-                hostname: None,
-                app_name: Some(app_name.clone()),
-                permissions: vec![Permission::IngestEvents.as_str().into()],
-            }));
-        }
-        let dashboard_name = dashboard.as_ref().expect("chosen > 0 implies a role");
-        Ok(Some(Self {
-            name: dashboard_name.clone(),
-            agent_id: None,
-            hostname: None,
-            app_name: None,
-            permissions: vec![Permission::ReadDashboard.as_str().into()],
-        }))
-    }
 }
 
 /// Runs the `hub-key` subcommand. `database_url` comes from the caller
@@ -112,34 +64,46 @@ pub async fn run(action: HubKeyAction, database_url: &str) -> Result<(), Sentine
     let repo = ApiKeyRepository::new(pool);
 
     match &action {
-        HubKeyAction::Create { .. } => {
-            let Some(role) = Role::from_action(&action)? else {
-                return Err(SentinelError::Internal(
-                    "create handled without role".into(),
-                ));
-            };
+        HubKeyAction::Create {
+            agent,
+            hostname,
+            telemetry_apps,
+        } => {
+            validate_apps(telemetry_apps)?;
             let (raw_key, key_id) = generate_key();
             let hash = hash_key(&raw_key)?;
+            let mut permissions = vec![
+                Permission::IngestMetrics.as_str().into(),
+                Permission::IngestLogs.as_str().into(),
+            ];
+            if !telemetry_apps.is_empty() {
+                permissions.push(Permission::IngestTelemetry.as_str().into());
+            }
             let row = repo
                 .create(&InsertApiKey {
-                    name: role.name,
+                    name: agent.clone(),
                     hash,
-                    permissions: role.permissions,
+                    permissions,
                     key_id: key_id.clone(),
-                    agent_id: role.agent_id,
-                    hostname: role.hostname,
-                    app_name: role.app_name,
+                    agent_id: Some(agent.clone()),
+                    hostname: Some(hostname.clone().unwrap_or_else(|| agent.clone())),
+                    telemetry_apps: telemetry_apps.clone(),
                 })
                 .await?;
 
-            println!("API key created for '{}'", row.name);
+            println!("API key created for agent '{}'", row.name);
             println!("  key_id:   {key_id}");
-            println!("  role:     {:?}", row.role());
+            println!("  hostname: {}", row.hostname.clone().unwrap_or_default());
+            if !row.telemetry_apps.is_empty() {
+                println!("  telemetry apps: {}", row.telemetry_apps.join(", "));
+            }
             println!("  key:      {raw_key}");
             println!();
             println!("Store this key now — it is shown exactly once and never again.");
             Ok(())
         }
+        HubKeyAction::CreateReader { name } => create_reader(&repo, name).await,
+        HubKeyAction::AllowTelemetry { key_id, apps } => allow_telemetry(&repo, key_id, apps).await,
         HubKeyAction::List => {
             let keys = repo.list().await?;
             if keys.is_empty() {
@@ -147,8 +111,8 @@ pub async fn run(action: HubKeyAction, database_url: &str) -> Result<(), Sentine
                 return Ok(());
             }
             println!(
-                "{:<12} {:<20} {:<10} {:<24} {:<10}",
-                "KEY_ID", "NAME", "ROLE", "LAST_USED", "REVOKED"
+                "{:<12} {:<20} {:<24} {:<10}",
+                "KEY_ID", "NAME", "LAST_USED", "REVOKED"
             );
             for k in keys {
                 let last_used = k.last_used_at.map_or_else(
@@ -157,10 +121,9 @@ pub async fn run(action: HubKeyAction, database_url: &str) -> Result<(), Sentine
                 );
                 let revoked = if k.revoked_at.is_some() { "yes" } else { "no" };
                 println!(
-                    "{:<12} {:<20} {:<10} {:<24} {:<10}",
+                    "{:<12} {:<20} {:<24} {:<10}",
                     k.key_id,
                     truncate(&k.name, 20),
-                    format!("{:?}", k.role()).to_uppercase(),
                     last_used,
                     revoked
                 );
@@ -182,6 +145,56 @@ pub async fn run(action: HubKeyAction, database_url: &str) -> Result<(), Sentine
     }
 }
 
+/// `hub-key create-reader`.
+async fn create_reader(repo: &ApiKeyRepository, name: &str) -> Result<(), SentinelError> {
+    let (raw_key, key_id) = generate_key();
+    let hash = hash_key(&raw_key)?;
+    repo.create(&InsertApiKey {
+        name: name.to_string(),
+        hash,
+        permissions: vec![Permission::ReadTelemetry.as_str().into()],
+        key_id: key_id.clone(),
+        agent_id: None,
+        hostname: None,
+        telemetry_apps: Vec::new(),
+    })
+    .await?;
+    println!("Reader key created '{name}' (read:telemetry)");
+    println!("  key_id:   {key_id}");
+    println!("  key:      {raw_key}");
+    println!();
+    println!("Use it as the dashboard password (any user name) or as X-API-KEY.");
+    println!("Store this key now — it is shown exactly once and never again.");
+    Ok(())
+}
+
+/// `hub-key allow-telemetry`.
+async fn allow_telemetry(
+    repo: &ApiKeyRepository,
+    key_id: &str,
+    apps: &[String],
+) -> Result<(), SentinelError> {
+    validate_apps(apps)?;
+    if repo.set_telemetry_apps(key_id, apps).await? {
+        println!(
+            "Key '{key_id}' may now relay telemetry for: {}",
+            apps.join(", ")
+        );
+        println!("Note: the running hub picks this up within 60s (key cache TTL).");
+    } else {
+        println!("No active daemon key '{key_id}'.");
+    }
+    Ok(())
+}
+
+/// App names follow the `telemetry_events.app` rule.
+fn validate_apps(apps: &[String]) -> Result<(), SentinelError> {
+    for app in apps {
+        crate::telemetry::validate_app_name(app).map_err(SentinelError::ConfigError)?;
+    }
+    Ok(())
+}
+
 fn truncate(value: &str, max: usize) -> String {
     if value.chars().count() <= max {
         value.to_string()
@@ -193,83 +206,14 @@ fn truncate(value: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn role_selection_requires_exactly_one() {
-        // All none -> error.
-        let err = Role::from_action(&HubKeyAction::Create {
-            agent: None,
-            hostname: None,
-            app: None,
-            dashboard: None,
-        })
-        .unwrap_err();
-        assert!(err.to_string().contains("exactly one"), "{err}");
-
-        // Two -> error.
-        let err = Role::from_action(&HubKeyAction::Create {
-            agent: Some("a".into()),
-            hostname: None,
-            app: Some("b".into()),
-            dashboard: None,
-        })
-        .unwrap_err();
-        assert!(err.to_string().contains("exactly one"), "{err}");
-
-        // Agent role with defaults.
-        let role = Role::from_action(&HubKeyAction::Create {
-            agent: Some("ecom-01".into()),
-            hostname: None,
-            app: None,
-            dashboard: None,
-        })
-        .unwrap()
-        .unwrap();
-        assert_eq!(role.agent_id.as_deref(), Some("ecom-01"));
-        assert_eq!(role.hostname.as_deref(), Some("ecom-01"));
-        assert!(role.permissions.contains(&"ingest:metrics".to_string()));
-
-        // App role.
-        let role = Role::from_action(&HubKeyAction::Create {
-            agent: None,
-            hostname: None,
-            app: Some("globalware".into()),
-            dashboard: None,
-        })
-        .unwrap()
-        .unwrap();
-        assert_eq!(role.app_name.as_deref(), Some("globalware"));
-        assert_eq!(role.permissions, vec!["ingest:events"]);
-
-        // Dashboard role.
-        let role = Role::from_action(&HubKeyAction::Create {
-            agent: None,
-            hostname: None,
-            app: None,
-            dashboard: Some("ws-laptop".into()),
-        })
-        .unwrap()
-        .unwrap();
-        assert!(role.agent_id.is_none() && role.app_name.is_none());
-        assert_eq!(role.permissions, vec!["read:dashboard"]);
-    }
-
-    #[test]
-    fn role_from_list_actions_is_none() {
-        assert!(Role::from_action(&HubKeyAction::List).unwrap().is_none());
-        assert!(
-            Role::from_action(&HubKeyAction::Revoke {
-                key_id: "a1b2c3d4".into()
-            })
-            .unwrap()
-            .is_none()
-        );
-    }
-
     #[test]
     fn truncate_shortens() {
-        assert_eq!(truncate("short", 20), "short");
-        assert_eq!(truncate("0123456789012345678901", 20).chars().count(), 20);
+        assert_eq!(super::truncate("short", 20), "short");
+        assert_eq!(
+            super::truncate("0123456789012345678901", 20)
+                .chars()
+                .count(),
+            20
+        );
     }
 }

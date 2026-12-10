@@ -1,4 +1,4 @@
-//! API-key authentication for every hub path (gRPC + REST).
+//! API-key authentication for the hub's gRPC path.
 //!
 //! Verification path, cheapest steps first, so unauthenticated traffic
 //! cannot burn CPU:
@@ -59,8 +59,10 @@ fn key_format_re() -> &'static Regex {
 pub enum Permission {
     IngestMetrics,
     IngestLogs,
-    IngestEvents,
-    ReadDashboard,
+    /// Relay app telemetry (only for the apps on the key row).
+    IngestTelemetry,
+    /// Read telemetry insights and the dashboard.
+    ReadTelemetry,
 }
 
 impl Permission {
@@ -70,8 +72,8 @@ impl Permission {
         match self {
             Self::IngestMetrics => "ingest:metrics",
             Self::IngestLogs => "ingest:logs",
-            Self::IngestEvents => "ingest:events",
-            Self::ReadDashboard => "read:dashboard",
+            Self::IngestTelemetry => "ingest:telemetry",
+            Self::ReadTelemetry => "read:telemetry",
         }
     }
 
@@ -80,41 +82,95 @@ impl Permission {
         match value {
             "ingest:metrics" => Some(Self::IngestMetrics),
             "ingest:logs" => Some(Self::IngestLogs),
-            "ingest:events" => Some(Self::IngestEvents),
-            "read:dashboard" => Some(Self::ReadDashboard),
+            "ingest:telemetry" => Some(Self::IngestTelemetry),
+            "read:telemetry" => Some(Self::ReadTelemetry),
             _ => None,
         }
     }
 }
 
 /// The authenticated caller: permissions plus the trusted identity from the
-/// key row. Client-supplied identity fields are never part of this.
+/// key row. Client-supplied identity fields are never part of this. Built
+/// only from a key row; callers ask it questions instead of reading fields.
 #[derive(Debug, Clone)]
 pub struct Principal {
-    pub key_id: String,
-    pub permissions: HashSet<Permission>,
+    key_id: String,
+    permissions: HashSet<Permission>,
     /// Present only for agent keys.
-    pub agent_id: Option<String>,
+    agent_id: Option<String>,
     /// Present only for agent keys (trusted hostname, set at key creation).
-    pub hostname: Option<String>,
-    /// Present only for app keys.
-    pub app_name: Option<String>,
+    hostname: Option<String>,
+    /// Apps this key may relay telemetry for (empty = none).
+    telemetry_apps: Vec<String>,
 }
 
+/// Why an authenticated key may not do what it asked. The `Display` text
+/// is the message sent to the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Denied {
+    /// The key lacks this permission.
+    Missing(Permission),
+    /// The call needs an agent key and this one is not bound to an agent.
+    NotAnAgent,
+}
+
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(permission) => write!(f, "key lacks {}", permission.as_str()),
+            Self::NotAnAgent => f.write_str(
+                "this key is not bound to an agent; agent keys are required for ingestion",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Denied {}
+
 impl Principal {
-    /// Requires a permission or fails with a descriptive auth error.
+    /// The key's public id (`snt_<key_id>_...`).
+    #[must_use]
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    /// Requires a permission.
     ///
     /// # Errors
-    /// `AuthError` when the permission is missing.
-    pub fn require(&self, permission: Permission) -> Result<(), SentinelError> {
+    /// [`Denied::Missing`] when the key lacks it.
+    pub fn require(&self, permission: Permission) -> Result<(), Denied> {
         if self.permissions.contains(&permission) {
             Ok(())
         } else {
-            Err(SentinelError::AuthError(format!(
-                "key lacks required permission '{}'",
-                permission.as_str()
-            )))
+            Err(Denied::Missing(permission))
         }
+    }
+
+    /// The agent this key is bound to: `(agent_id, hostname)`, both from
+    /// the key row.
+    ///
+    /// # Errors
+    /// [`Denied::NotAnAgent`] for a key without an agent and hostname.
+    pub fn bound_agent(&self) -> Result<(&str, &str), Denied> {
+        match (&self.agent_id, &self.hostname) {
+            (Some(agent_id), Some(hostname)) => Ok((agent_id, hostname)),
+            _ => Err(Denied::NotAnAgent),
+        }
+    }
+
+    /// The agent id this key is bound to (the hostname is not needed).
+    ///
+    /// # Errors
+    /// [`Denied::NotAnAgent`] for a key without an agent.
+    pub fn bound_agent_id(&self) -> Result<&str, Denied> {
+        self.agent_id.as_deref().ok_or(Denied::NotAnAgent)
+    }
+
+    /// True when this key may relay telemetry for `app` (it is on the key
+    /// row's allowlist). The `ingest:telemetry` permission is separate.
+    #[must_use]
+    pub fn may_relay(&self, app: &str) -> bool {
+        self.telemetry_apps.iter().any(|a| a == app)
     }
 }
 
@@ -316,7 +372,7 @@ fn principal_from_row(row: &ApiKeyRow) -> Principal {
         permissions,
         agent_id: row.agent_id.clone(),
         hostname: row.hostname.clone(),
-        app_name: row.app_name.clone(),
+        telemetry_apps: row.telemetry_apps.clone(),
     }
 }
 
@@ -400,8 +456,8 @@ mod tests {
         for p in [
             Permission::IngestMetrics,
             Permission::IngestLogs,
-            Permission::IngestEvents,
-            Permission::ReadDashboard,
+            Permission::IngestTelemetry,
+            Permission::ReadTelemetry,
         ] {
             assert_eq!(Permission::parse(p.as_str()), Some(p));
         }
@@ -412,15 +468,48 @@ mod tests {
     fn principal_require_enforces() {
         let mut principal = Principal {
             key_id: "a1b2c3d4".into(),
-            permissions: HashSet::from([Permission::IngestEvents]),
+            permissions: HashSet::from([Permission::IngestLogs]),
             agent_id: None,
             hostname: None,
-            app_name: Some("app".into()),
+            telemetry_apps: Vec::new(),
         };
-        assert!(principal.require(Permission::IngestEvents).is_ok());
-        assert!(principal.require(Permission::ReadDashboard).is_err());
+        assert!(principal.require(Permission::IngestLogs).is_ok());
+        assert_eq!(
+            principal.require(Permission::IngestMetrics),
+            Err(Denied::Missing(Permission::IngestMetrics))
+        );
         principal.permissions.clear();
-        assert!(principal.require(Permission::IngestEvents).is_err());
+        assert!(principal.require(Permission::IngestLogs).is_err());
+        assert_eq!(
+            Denied::Missing(Permission::IngestTelemetry).to_string(),
+            "key lacks ingest:telemetry"
+        );
+    }
+
+    #[test]
+    fn principal_agent_binding_and_relay_allowlist() {
+        let mut principal = Principal {
+            key_id: "a1b2c3d4".into(),
+            permissions: HashSet::new(),
+            agent_id: None,
+            hostname: None,
+            telemetry_apps: vec!["choreagry".into()],
+        };
+        assert_eq!(principal.bound_agent(), Err(Denied::NotAnAgent));
+        assert_eq!(principal.bound_agent_id(), Err(Denied::NotAnAgent));
+        principal.agent_id = Some("vps1".into());
+        assert_eq!(principal.bound_agent_id(), Ok("vps1"));
+        assert_eq!(principal.bound_agent(), Err(Denied::NotAnAgent));
+        principal.hostname = Some("vps1.example".into());
+        assert_eq!(principal.bound_agent(), Ok(("vps1", "vps1.example")));
+        assert_eq!(
+            Denied::NotAnAgent.to_string(),
+            "this key is not bound to an agent; agent keys are required for ingestion"
+        );
+        assert!(principal.may_relay("choreagry"));
+        assert!(!principal.may_relay("other"));
+        assert!(!principal.may_relay(""));
+        assert_eq!(principal.key_id(), "a1b2c3d4");
     }
 
     // ---- hashing ----
