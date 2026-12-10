@@ -43,7 +43,6 @@ Needs:
 ```bash
 git clone https://github.com/WSINTRA/sentinalysis.git
 cd sentinalysis
-git checkout v2-root                # or master, once it is merged
 cargo build --release
 ./target/release/sentinel --help     # smoke check
 ```
