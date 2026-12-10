@@ -3,6 +3,10 @@
 A stripped-back rebuild of Sentinel: a deployable **hub** and a **daemon** that
 reports to it. Nothing is reported unless a daemon is running.
 
+> v1 (TUI, REST API, React dashboard, separate agent) was removed from this
+> repository. It lives in git history: `2b10905` is the last commit that has
+> it (v2 was then in `version2/`).
+
 ```
  daemon (per server)                          hub (central)
  tail -> parse -> filter -> classify   gRPC   auth (API key) -> validate -> Postgres
@@ -89,6 +93,8 @@ src/telemetry/         beacon envelope, UA families, day-salted visitor hash
 src/hub/               grpc, auth, validate, retention, keys_cli, http + dashboard
 src/daemon/            forwarding client, host logs, metrics, Docker logs, beacon route
 src/db/                pool + repositories
+src/wire.rs            protocol limits both roles share
+src/net.rs             loopback / Tailscale address checks
 deploy/                systemd units and env example (see DEPLOY.md)
 ```
 
@@ -112,5 +118,5 @@ disposable database (they apply the migrations to it):
 SENTINEL_TEST_DATABASE_URL=postgresql://localhost/sentinel_test cargo test
 ```
 
-CI (`.github/workflows/ci.yml`) builds and tests the v1 workspace at the
-repository root only; run the commands above for `version2/` by hand.
+CI (`.github/workflows/ci.yml`) runs the same fmt, clippy and test commands on
+every pull request and on pushes to `master` (the Postgres tests skip there).

@@ -25,7 +25,7 @@ Sentinel v2 is a single Rust binary (v0.2.0) that runs in one of two roles:
   the hub over gRPC.
 
 The single most important architectural rule (see `README.md`,
-`proto/sentinel.proto`, and the top-level `AGENTS.md`): **the API key is the
+`proto/sentinel.proto`, and `AGENTS.md`): **the API key is the
 identity.** The wire protocol carries *no* identity fields — the hub reads
 `agent_id`/`hostname` from the key's database row. This is why you create one
 key per host.
@@ -227,8 +227,8 @@ v2 is deliberately stripped down (see the "Differences from v1" section in
 agent, service tracking, PID files). **There is no web UI for logs or
 alerting.** The two servers give you a central Postgres that accumulates
 threat-classified logs + metrics from the monitored host; you query it
-directly. If you were expecting a log dashboard, that is in the v1 project (the
-parent directory), not in `version2`.
+directly. If you were expecting a log dashboard, that was the v1 project, now
+removed from the repository (it is in git history up to commit `2b10905`).
 
 The one exception is **app telemetry**: anonymous beacons from a web app,
 relayed by the daemon's loopback beacon route, stored in `telemetry_events`
