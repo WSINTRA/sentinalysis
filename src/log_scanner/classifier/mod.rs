@@ -189,8 +189,7 @@ impl Classifier {
             .metadata
             .request_path
             .as_ref()
-            .map(|p| p.to_lowercase())
-            .unwrap_or_default();
+            .map_or_default(|p| p.to_lowercase());
         let user_agent = entry.metadata.user_agent.as_ref().map(|u| u.to_lowercase());
 
         for rule in patterns::PATTERN_RULES {
