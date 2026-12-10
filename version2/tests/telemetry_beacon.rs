@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use sentinel::config::{BeaconAppConfig, BeaconConfig};
 use sentinel::daemon::beacon::{
-    BeaconState, Flushed, TelemetrySink, configure, flush_once, refused_counts,
+    BeaconState, Flushed, SendError, TelemetrySink, configure, flush_once, refused_counts,
 };
 use sentinel::hub::pb::{TelemetryEvent, TelemetryRequest};
 
@@ -217,7 +217,7 @@ async fn test_bots_flagged_not_dropped_and_get_no_visitor() {
 // ---- forwarding ----
 
 struct FakeHub {
-    reply: Result<(), tonic::Code>,
+    reply: Result<(), SendError>,
     seen: Mutex<Vec<TelemetryRequest>>,
 }
 
@@ -225,13 +225,13 @@ impl TelemetrySink for FakeHub {
     fn send(
         &self,
         request: TelemetryRequest,
-    ) -> impl std::future::Future<Output = Result<(), tonic::Status>> + Send {
+    ) -> impl std::future::Future<Output = Result<(), SendError>> + Send {
         self.seen.lock().unwrap().push(request);
-        std::future::ready(self.reply.map_err(|code| tonic::Status::new(code, "fake")))
+        std::future::ready(self.reply.clone())
     }
 }
 
-fn hub(reply: Result<(), tonic::Code>) -> FakeHub {
+fn hub(reply: Result<(), SendError>) -> FakeHub {
     FakeHub {
         reply,
         seen: Mutex::new(Vec::new()),
@@ -288,7 +288,7 @@ async fn test_flush_reports_refusals_when_no_event_waits() {
 async fn test_flush_requeues_on_transient_failure() {
     let state = filled_state().await;
     assert_eq!(
-        flush_once(&state, &hub(Err(tonic::Code::Unavailable)), 500).await,
+        flush_once(&state, &hub(Err(SendError::Transient("fake".into()))), 500).await,
         Flushed::Requeued(2)
     );
     assert_eq!(state.buffered(), 2);
@@ -308,7 +308,7 @@ async fn test_flush_requeues_on_transient_failure() {
 #[actix_web::test]
 async fn test_flush_drops_batch_the_hub_refuses() {
     let state = filled_state().await;
-    let refused = flush_once(&state, &hub(Err(tonic::Code::PermissionDenied)), 500).await;
+    let refused = flush_once(&state, &hub(Err(SendError::Rejected("fake".into()))), 500).await;
     assert_eq!(refused, Flushed::Refused(2));
     assert_eq!(state.buffered(), 0);
     let edge = state.take_edge_stats();

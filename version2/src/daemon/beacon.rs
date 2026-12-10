@@ -267,18 +267,50 @@ pub fn to_wire(e: BeaconEvent) -> TelemetryEvent {
     }
 }
 
+/// Why a batch did not reach the hub. The text is for logs only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendError {
+    /// Worth retrying: the hub was unreachable, busy or failed.
+    Transient(String),
+    /// The hub refused the batch as invalid or not allowed: retrying
+    /// cannot help.
+    Rejected(String),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transient(why) | Self::Rejected(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for SendError {}
+
 /// Where forwarded batches go (the hub client; a fake in tests).
 pub trait TelemetrySink {
     /// Sends one batch.
     fn send(
         &self,
         request: TelemetryRequest,
-    ) -> impl std::future::Future<Output = Result<(), tonic::Status>> + Send;
+    ) -> impl std::future::Future<Output = Result<(), SendError>> + Send;
 }
 
 impl TelemetrySink for HubClient {
-    async fn send(&self, request: TelemetryRequest) -> Result<(), tonic::Status> {
-        self.send_telemetry(request).await
+    async fn send(&self, request: TelemetryRequest) -> Result<(), SendError> {
+        self.send_telemetry(request)
+            .await
+            .map_err(|status| send_error(&status))
+    }
+}
+
+/// Maps a gRPC status to a [`SendError`]: an invalid batch or a key that
+/// may not relay it is rejected, anything else is transient.
+fn send_error(status: &tonic::Status) -> SendError {
+    let why = format!("{:?}: {}", status.code(), status.message());
+    match status.code() {
+        tonic::Code::InvalidArgument | tonic::Code::PermissionDenied => SendError::Rejected(why),
+        _ => SendError::Transient(why),
     }
 }
 
@@ -313,15 +345,10 @@ pub async fn flush_once(
     };
     match sink.send(request.clone()).await {
         Ok(()) => Flushed::Sent(n),
-        Err(status)
-            if matches!(
-                status.code(),
-                tonic::Code::InvalidArgument | tonic::Code::PermissionDenied
-            ) =>
-        {
+        Err(SendError::Rejected(why)) => {
             tracing::warn!(
                 events = n,
-                code = ?status.code(),
+                error = %why,
                 "hub refused telemetry batch; dropped (check the key's telemetry apps)"
             );
             state.restore(Vec::new(), edge);
@@ -330,8 +357,8 @@ pub async fn flush_once(
             }
             Flushed::Refused(n)
         }
-        Err(status) => {
-            tracing::warn!(events = n, code = ?status.code(), "telemetry send failed; will retry");
+        Err(SendError::Transient(why)) => {
+            tracing::warn!(events = n, error = %why, "telemetry send failed; will retry");
             state.restore(request.events, edge);
             Flushed::Requeued(n)
         }
@@ -432,4 +459,38 @@ pub fn refused_counts(state: &BeaconState) -> BTreeMap<String, u64> {
         .iter()
         .map(|(k, v)| (k.clone(), *v))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_invalid_or_forbidden_batches_are_rejected_the_rest_retried() {
+        for code in [tonic::Code::InvalidArgument, tonic::Code::PermissionDenied] {
+            assert!(matches!(
+                send_error(&tonic::Status::new(code, "no")),
+                SendError::Rejected(_)
+            ));
+        }
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::Unauthenticated,
+            tonic::Code::ResourceExhausted,
+            tonic::Code::Internal,
+            tonic::Code::DeadlineExceeded,
+        ] {
+            assert!(matches!(
+                send_error(&tonic::Status::new(code, "later")),
+                SendError::Transient(_)
+            ));
+        }
+        assert_eq!(
+            send_error(&tonic::Status::permission_denied(
+                "key lacks ingest:telemetry"
+            ))
+            .to_string(),
+            "PermissionDenied: key lacks ingest:telemetry"
+        );
+    }
 }
