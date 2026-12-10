@@ -2,8 +2,8 @@
 //!
 //! `Scanner` consumes `TailEvent`s from the tailer, runs each line through
 //! the [`Pipeline`], and flushes batches of `InsertLogEntry` to a
-//! [`LogSink`] (the database in production, an in-memory collector in
-//! tests). Batching policy: flush at `BATCH_SIZE` entries or every
+//! [`LogSink`] (the gRPC forwarding sink in the daemon, an in-memory
+//! collector in tests). Batching policy: flush at `BATCH_SIZE` entries or every
 //! `BATCH_INTERVAL`, whichever comes first; a final flush happens on
 //! shutdown.
 
@@ -15,7 +15,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::db::models::InsertLogEntry;
-use crate::db::repositories::log_entry_repo::LogEntryRepository;
 use crate::error::SentinelError;
 use crate::log_scanner::pipeline::{BoxFuture, Pipeline};
 use crate::log_scanner::tailer::TailEvent;
@@ -32,27 +31,6 @@ pub trait LogSink: Send + Sync {
         &'s self,
         entries: &'s [InsertLogEntry],
     ) -> BoxFuture<'s, Result<usize, SentinelError>>;
-}
-
-/// [`LogSink`] backed by the [`LogEntryRepository`].
-pub struct RepositorySink<'a> {
-    repo: &'a LogEntryRepository,
-}
-
-impl<'a> RepositorySink<'a> {
-    #[must_use]
-    pub fn new(repo: &'a LogEntryRepository) -> Self {
-        Self { repo }
-    }
-}
-
-impl LogSink for RepositorySink<'_> {
-    fn insert_batch<'s>(
-        &'s self,
-        entries: &'s [InsertLogEntry],
-    ) -> BoxFuture<'s, Result<usize, SentinelError>> {
-        Box::pin(self.repo.insert_batch(entries))
-    }
 }
 
 /// Consumes tail events, processes them with the pipeline, and batches

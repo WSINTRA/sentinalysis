@@ -1,13 +1,12 @@
-//! Sentinel CLI: parses flags and starts the TUI, daemon, hub, or agent;
-//! `hub-key` manages hub API keys.
+//! Sentinel CLI: parses flags and starts the hub or daemon; `hub-key`
+//! manages hub API keys.
 
 use std::path::PathBuf;
 use std::process;
 
 use clap::{Parser, Subcommand};
-use tracing::{error, info};
+use tracing::error;
 
-use sentinel::daemon::{ensure_daemon_running, run_daemon};
 use sentinel::db::pool::create_pool;
 use sentinel::error::SentinelError;
 use sentinel::hub::keys_cli::{HubKeyAction, run as run_hub_key};
@@ -15,25 +14,16 @@ use sentinel::setup::{init_tracing, load_config};
 
 // One flag per mode is the documented CLI surface; a bool-per-mode is the
 // clearest shape for clap here.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Parser, Debug)]
 #[command(name = "sentinel", about = "Log monitoring and security analysis tool")]
 struct Cli {
-    /// Run in TUI mode (interactive terminal interface)
-    #[arg(long, conflicts_with_all = ["daemon", "hub", "agent"])]
-    tui: bool,
-
-    /// Run in daemon mode (background scanning)
-    #[arg(long, default_value_t = false)]
-    daemon: bool,
-
-    /// Run in hub mode (gRPC ingestion + REST API + dashboard)
-    #[arg(long, conflicts_with_all = ["daemon", "tui", "agent"])]
+    /// Run in hub mode (gRPC ingestion server; requires Postgres)
+    #[arg(long, conflicts_with = "daemon")]
     hub: bool,
 
-    /// Run in agent mode (forward metrics + logs to the hub)
-    #[arg(long, conflicts_with_all = ["daemon", "tui", "hub"])]
-    agent: bool,
+    /// Run in daemon mode (tail, parse, classify, forward to the hub)
+    #[arg(long)]
+    daemon: bool,
 
     /// Path to configuration file
     #[arg(short, long, default_value = "config.yaml")]
@@ -67,12 +57,19 @@ async fn run() -> Result<(), SentinelError> {
 
     let config = load_config(&cli.config)?;
 
-    // The agent is the only mode without local database access: it
-    // forwards to the hub over gRPC and never touches Postgres.
-    if cli.agent {
-        return sentinel::agent::run(config).await;
+    if !cli.hub && !cli.daemon && cli.command.is_none() {
+        return Err(SentinelError::ConfigError(
+            "no mode selected: pass --hub or --daemon (or a hub-key subcommand)".into(),
+        ));
     }
 
+    // The daemon is the only mode without local database access: it
+    // forwards to the hub over gRPC and never touches Postgres.
+    if cli.daemon {
+        return sentinel::daemon::run(config).await;
+    }
+
+    // Hub mode (and the hub-key subcommand) needs the hub's database.
     let database_url = std::env::var("DATABASE_URL").map_err(|_| {
         SentinelError::ConfigError("DATABASE_URL environment variable not set".into())
     })?;
@@ -83,43 +80,7 @@ async fn run() -> Result<(), SentinelError> {
     }
 
     let pool = create_pool(&database_url).await?;
-
-    info!(
-        "Sentinel starting in {} mode",
-        if cli.tui {
-            "TUI"
-        } else if cli.hub {
-            "hub"
-        } else {
-            "daemon"
-        }
-    );
-
-    if cli.tui {
-        ensure_daemon_running(&cli.config).await?;
-        run_tui(pool, &config).await
-    } else if cli.hub {
-        sentinel::hub::run_hub::run(pool, config).await
-    } else {
-        run_daemon(pool, config).await
-    }
-}
-
-async fn run_tui(
-    pool: sqlx::PgPool,
-    config: &sentinel::config::Config,
-) -> Result<(), SentinelError> {
-    info!("TUI mode starting");
-
-    // The TUI lists the same sources the daemon tails, from the config.
-    let discovery =
-        sentinel::log_scanner::source_discovery::SourceDiscovery::from_config(&config.log_watching);
-    let data_source = sentinel::tui::data::pg::PgLogDataSource::new(pool, discovery);
-
-    let app = sentinel::tui::app::App::new(data_source);
-    let mut tui = sentinel::tui::Tui::new()?;
-
-    tui.run(app).await
+    sentinel::hub::run_hub::run(pool, config).await
 }
 
 fn load_dotenv() {

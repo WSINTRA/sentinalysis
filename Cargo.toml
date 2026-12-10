@@ -1,42 +1,34 @@
 [package]
 name = "sentinel"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
-futures = "0.3"
-
-# Web framework
-actix-web = { version = "4", features = ["rustls-0_23"] }
-actix-tls = { version = "3", features = ["rustls-0_23"] }
-actix-files = "0.6"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 
-# Database
+# Database (hub)
 sqlx = { version = "0.8", features = [
     "runtime-tokio-rustls",
     "postgres",
     "chrono",
     "uuid",
     "migrate",
+    "json",
 ] }
 
-# System monitoring
+# System monitoring (daemon)
 sysinfo = "0.33"
 
 # File watching (uses inotify on Linux)
 notify = "7"
 crossbeam-channel = "0.5"
-
-# Systemd journal
-sdjournal = "0.1"
 
 # Glob pattern matching
 glob = "0.3"
@@ -63,13 +55,11 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 # Rate limiting
 governor = "0.8"
+# Daemon beacon route and hub read API/dashboard (actix owns its own thread)
+actix-web = { version = "4", default-features = false, features = ["macros"] }
 
-# TUI
-ratatui = "0.29"
-crossterm = { version = "0.28", features = ["event-stream"] }
-
-# gRPC (hub + agent)
-tonic = "0.12"
+# gRPC (hub + daemon)
+tonic = { version = "0.12", features = ["tls", "tls-native-roots"] }
 prost = "0.13"
 tokio-stream = { version = "0.1", features = ["net"] }
 
@@ -86,13 +76,11 @@ dotenvy = "0.15"
 # CLI
 clap = { version = "4", features = ["derive"] }
 
-# Enum utilities
-strum = { version = "0.26", features = ["derive"] }
-
 [dev-dependencies]
 rstest = "0.24"
 proptest = "1"
 tempfile = "3"
+rcgen = "0.13"
 
 [build-dependencies]
 tonic-build = "0.12"
@@ -109,3 +97,6 @@ missing_panics_doc = "allow"
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"
 cast_precision_loss = "allow"
+# New in clippy 1.99 (pedantic): `assert!(x.is_empty())` reads more plainly in tests than
+# the suggested `assert_eq!(x, [] as [T; 0])`.
+assert_is_empty = "allow"

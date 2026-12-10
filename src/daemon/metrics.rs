@@ -124,8 +124,7 @@ fn disk_totals(disks: &Disks) -> (u64, u64) {
 pub fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or_default())
-        .unwrap_or_default()
+        .map_or_default(|d| i64::try_from(d.as_millis()).unwrap_or_default())
 }
 
 #[cfg(test)]

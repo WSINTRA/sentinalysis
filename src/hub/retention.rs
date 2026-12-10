@@ -1,6 +1,6 @@
 //! Daily retention pruning for hub tables.
 //!
-//! Event payloads carry PII (cart contents, user IDs), so retention is a
+//! Log entries carry PII (client IPs, user agents), so retention is a
 //! security control, not just housekeeping. Deletes run in batches to
 //! avoid long locks on a small (2GB) database.
 
@@ -37,13 +37,9 @@ pub async fn run(pool: PgPool, hub: HubConfig, cancel: CancellationToken) {
 /// Database failures propagate for the caller to log.
 pub async fn prune_all(pool: &PgPool, hub: &HubConfig) -> Result<(), SentinelError> {
     if hub.retention_days > 0 {
-        let events = crate::db::repositories::app_event_repo::AppEventRepository::new(pool.clone())
-            .prune(hub.retention_days)
-            .await?;
         let logs = prune_log_entries(pool, hub.retention_days).await?;
         tracing::info!(
             days = hub.retention_days,
-            app_events = events,
             log_entries = logs,
             "retention prune complete"
         );
@@ -57,6 +53,17 @@ pub async fn prune_all(pool: &PgPool, hub: &HubConfig) -> Result<(), SentinelErr
             days = hub.metrics_retention_days,
             system_metrics = metrics,
             "metric retention prune complete"
+        );
+    }
+    if hub.telemetry_retention_days > 0 {
+        let events =
+            crate::db::repositories::telemetry_repo::TelemetryRepository::new(pool.clone())
+                .prune(hub.telemetry_retention_days)
+                .await?;
+        tracing::info!(
+            days = hub.telemetry_retention_days,
+            telemetry_events = events,
+            "telemetry retention prune complete"
         );
     }
     Ok(())

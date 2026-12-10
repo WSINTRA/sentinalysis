@@ -1,11 +1,11 @@
-# Sentinel hub: gRPC ingestion + REST API + dashboard + retention.
+# Sentinel hub: gRPC ingestion + auth + retention (state lives in Postgres).
 # Install: cp to /etc/systemd/system/, then
 #   systemctl daemon-reload && systemctl enable --now sentinel-hub
-# Requires: /etc/sentinel/hub.env (DATABASE_URL) and /etc/sentinel/hub.yaml
-# See deploy/README.md for the full setup and deploy/config/hub.example.yaml.
+# Requires /etc/sentinel/hub.env (DATABASE_URL) and /etc/sentinel/hub.yaml.
+# See DEPLOY.md.
 
 [Unit]
-Description=Sentinel hub (ingestion + dashboard)
+Description=Sentinel hub
 After=network-online.target postgresql.service
 Wants=network-online.target
 
@@ -18,9 +18,6 @@ ExecStart=/usr/local/bin/sentinel --hub --config /etc/sentinel/hub.yaml
 Restart=on-failure
 RestartSec=5
 
-# ---- Hardening: filesystem ----
-# All persistent state lives in Postgres; the hub only reads config,
-# the env file, the SPA bundle, and (optionally) TLS certs.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -37,12 +34,8 @@ SystemCallFilter=@system-service
 SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=
-# Adjust these paths if your config/certs/SPA live elsewhere.
-# NOTE: with hub.tls.enabled, the cert/key paths must also be readable,
-# e.g. add: ReadOnlyPaths=/etc/sentinel/tls.crt /etc/sentinel/tls.key
+# Config, env file and the TLS cert/key copies (see DEPLOY.md).
 ReadOnlyPaths=/etc/sentinel
-# rest_host/grpc_host binds: loopback or Tailscale (100.64/10) without TLS;
-# anything else must enable hub.tls.enabled (startup guard refuses).
 
 [Install]
 WantedBy=multi-user.target

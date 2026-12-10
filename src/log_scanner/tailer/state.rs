@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 
-use glob::Pattern;
 use notify::{Event, EventKind};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -86,7 +85,7 @@ impl TailerState {
                 continue;
             };
 
-            if !matches_pattern(&path, &cfg.pattern) || is_rotated_log(file_name) {
+            if !cfg.accepts(&path) || is_rotated_log(file_name) {
                 continue;
             }
 
@@ -154,7 +153,7 @@ impl TailerState {
                 }
             } else if matches!(event.kind, EventKind::Create(_)) && !is_rotated_log(file_name) {
                 if let Some(cfg) = find_matching_config(&path, watch_configs, watched_dirs)
-                    && matches_pattern(&path, &cfg.pattern)
+                    && cfg.accepts(&path)
                 {
                     self.tailed_files.insert(path.clone());
                     self.positions.insert(path.clone(), 0);
@@ -177,15 +176,6 @@ impl TailerState {
         }
 
         Ok(())
-    }
-}
-
-/// Glob match against the file name only (never the directory part).
-fn matches_pattern(path: &Path, pattern: &Pattern) -> bool {
-    if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
-        pattern.matches(file_name)
-    } else {
-        false
     }
 }
 
@@ -224,15 +214,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_matches_pattern_with_log_pattern() {
-        let pattern = Pattern::new("*.log").unwrap();
-        assert!(matches_pattern(Path::new("access.log"), &pattern));
-        assert!(matches_pattern(
-            Path::new("example.com-access.log"),
-            &pattern
-        ));
-        assert!(!matches_pattern(Path::new("access.log.1"), &pattern));
-        assert!(!matches_pattern(Path::new("access.log.gz"), &pattern));
+    fn test_accepts_matches_file_name_pattern() {
+        let cfg = LogWatchConfig::new(PathBuf::from("/var/log/nginx"), "*.log").unwrap();
+        assert!(cfg.accepts(Path::new("access.log")));
+        assert!(cfg.accepts(Path::new("example.com-access.log")));
+        assert!(!cfg.accepts(Path::new("access.log.1")));
+        assert!(!cfg.accepts(Path::new("access.log.gz")));
+    }
+
+    #[test]
+    fn test_accepts_skips_excluded_file_names() {
+        let mut cfg = LogWatchConfig::new(PathBuf::from("/var/log/nginx"), "*-access.log").unwrap();
+        cfg.exclude = super::super::compile_excludes(&["choreagry.com-*".to_string()]).unwrap();
+        assert!(cfg.accepts(Path::new("newglobalware.com-access.log")));
+        assert!(!cfg.accepts(Path::new("choreagry.com-access.log")));
+    }
+
+    #[tokio::test]
+    async fn test_discovery_never_reads_excluded_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("shop.example-access.log"), "keep\n").unwrap();
+        std::fs::write(dir.path().join("game.example-access.log"), "secret\n").unwrap();
+        let mut cfg = LogWatchConfig::new(dir.path().to_path_buf(), "*-access.log").unwrap();
+        cfg.exclude = super::super::compile_excludes(&["game.example-*".to_string()]).unwrap();
+        let mut state = TailerState::new(Vec::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        state.discover_existing_logs(&cfg, &tx).await.unwrap();
+        drop(tx);
+        let mut lines = Vec::new();
+        while let Some(Ok(line)) = rx.recv().await {
+            lines.push(line.line);
+        }
+        assert_eq!(lines, vec!["keep".to_string()]);
     }
 
     #[test]

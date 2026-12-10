@@ -37,11 +37,13 @@ pub struct TailLine {
 /// A tailed line or the error that stopped production.
 pub type TailEvent = Result<TailLine, SentinelError>;
 
-/// A watched directory plus the file-name glob to tail in it.
+/// A watched directory plus the file-name glob to tail in it, and the
+/// file-name globs to skip there.
 #[derive(Debug, Clone)]
 pub struct LogWatchConfig {
     pub directory: PathBuf,
     pub pattern: Pattern,
+    pub exclude: Vec<Pattern>,
 }
 
 impl LogWatchConfig {
@@ -50,8 +52,37 @@ impl LogWatchConfig {
         let pattern = Pattern::new(pattern).map_err(|e| {
             SentinelError::ConfigError(format!("invalid log watch pattern '{pattern}': {e}"))
         })?;
-        Ok(Self { directory, pattern })
+        Ok(Self {
+            directory,
+            pattern,
+            exclude: Vec::new(),
+        })
     }
+
+    /// Whether `path` is tailed: its file name matches the pattern and no
+    /// exclusion.
+    #[must_use]
+    pub fn accepts(&self, path: &std::path::Path) -> bool {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        self.pattern.matches(name) && !self.exclude.iter().any(|p| p.matches(name))
+    }
+}
+
+/// Compiles exclusion globs; an invalid one is a configuration error.
+///
+/// # Errors
+/// `ConfigError` naming the bad pattern.
+pub fn compile_excludes(patterns: &[String]) -> Result<Vec<Pattern>, SentinelError> {
+    patterns
+        .iter()
+        .map(|p| {
+            Pattern::new(p).map_err(|e| {
+                SentinelError::ConfigError(format!("invalid log exclude pattern '{p}': {e}"))
+            })
+        })
+        .collect()
 }
 
 /// Watches log files/directories and emits their new lines.
@@ -112,12 +143,29 @@ impl FileTailer {
     pub fn from_watch_config(
         config: &crate::config::LogWatchingConfig,
     ) -> Result<Self, SentinelError> {
+        let excludes = compile_excludes(&config.exclude_files)?;
         let mut tailer = Self::new();
         for dir_config in &config.directories {
             tailer = tailer.with_watch_directory(dir_config.path.clone(), &dir_config.pattern)?;
         }
-        if !config.files.is_empty() {
-            tailer = tailer.with_files(config.files.clone());
+        for watch in &mut tailer.watch_configs {
+            watch.exclude.clone_from(&excludes);
+        }
+        let files: Vec<PathBuf> = config
+            .files
+            .iter()
+            .filter(|f| {
+                let name = f.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                let skip = excludes.iter().any(|p| p.matches(name));
+                if skip {
+                    tracing::info!(file = %f.display(), "log file excluded by log_watching.exclude_files");
+                }
+                !skip
+            })
+            .cloned()
+            .collect();
+        if !files.is_empty() {
+            tailer = tailer.with_files(files);
         }
         Ok(tailer)
     }

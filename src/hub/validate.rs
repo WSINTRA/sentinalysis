@@ -1,106 +1,46 @@
-//! Shared input validation for every hub ingestion path (gRPC + REST).
+//! Shared input validation for the hub's gRPC ingestion path.
 //!
 //! Validation happens in Rust before any DB write and is mirrored by
 //! Postgres `CHECK` constraints as defense in depth. Rejections are always
 //! explicit (a reason is returned); data is never silently dropped.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use regex::Regex;
 use std::sync::OnceLock;
 
-/// Maximum serialized payload size for a single app event (4 KiB).
-pub const MAX_PAYLOAD_BYTES: usize = 4 * 1024;
-/// Maximum characters for an event/user/app/container name.
-pub const MAX_EVENT_TYPE_LEN: usize = 64;
-pub const MAX_USER_ID_LEN: usize = 128;
-pub const MAX_CONTAINER_LEN: usize = 64;
-/// Maximum `message` length for an agent log line (truncated server-side).
+use crate::telemetry::envelope::{Limits, RelayedEvent, check_relayed_event};
+
+/// Maximum characters for a name/token (service, unit type, container).
+pub const MAX_TOKEN_LEN: usize = 64;
+/// Maximum characters for a short free-text field (noise reason, vhost).
+pub const MAX_SHORT_TEXT_LEN: usize = 128;
+/// Maximum `message` length for a forwarded log line (truncated
+/// server-side).
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
-/// Maximum events accepted per `POST /v1/events` request.
-pub const MAX_EVENTS_PER_REQUEST: usize = 500;
-/// Maximum log lines accepted per `SendLogs` request.
-pub const MAX_LINES_PER_REQUEST: usize = 1000;
 /// Maximum characters for a request path / client IP / noise reason.
 pub const MAX_PATH_LEN: usize = 2048;
-/// Accepted `level` values for forwarded parsed entries (the agent's
+/// Accepted `level` values for forwarded parsed entries (the daemon's
 /// `LogLevel::as_str` vocabulary — validation only, no classification).
 pub const LEVELS: [&str; 6] = ["debug", "info", "warn", "error", "critical", "security"];
-/// Accepted `threat_level` values (the agent's `ThreatLevel::as_str`).
+/// Accepted `threat_level` values (the daemon's `ThreatLevel::as_str`).
 pub const THREAT_LEVELS: [&str; 5] = ["none", "low", "medium", "high", "critical"];
 /// Maximum threat categories per entry.
 pub const MAX_THREAT_CATEGORIES: usize = 16;
-/// Page size bounds for list endpoints.
-pub const MIN_LIMIT: i64 = 1;
-pub const MAX_LIMIT: i64 = 200;
-pub const DEFAULT_LIMIT: i64 = 50;
-pub const MAX_OFFSET: i64 = 100_000;
 /// Timestamp acceptance window: reject far-future (clock skew) and
 /// ancient (stale replay / garbage) timestamps.
 pub const MAX_FUTURE_SKEW_SECS: i64 = 5 * 60;
 pub const MAX_PAST_AGE_DAYS: i64 = 30;
-
-fn event_type_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[a-z0-9_.:-]{1,64}$").expect("valid regex"))
-}
-
-fn app_name_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^[a-z0-9._-]{1,64}$").expect("valid regex"))
-}
 
 fn container_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9._-]{1,64}$").expect("valid regex"))
 }
 
-/// Checks `event_type` against the charset/length rule and, when provided,
-/// the configured allowlist.
-pub fn event_type(value: &str, allowlist: Option<&[String]>) -> Result<(), String> {
-    if !event_type_re().is_match(value) {
-        return Err(format!(
-            "event_type '{value}' must match [a-z0-9_.:-] and be 1..={MAX_EVENT_TYPE_LEN} chars"
-        ));
-    }
-    if let Some(list) = allowlist
-        && !list.is_empty()
-        && !list.iter().any(|allowed| allowed == value)
-    {
-        return Err(format!(
-            "event_type '{value}' is not in the configured allowlist"
-        ));
-    }
-    Ok(())
-}
-
-/// Checks an app name (only reached via tests today: on the wire the
-/// app name always comes from the key row, which was validated at
-/// key-creation time).
-pub fn app_name(value: &str) -> Result<(), String> {
-    if !app_name_re().is_match(value) {
-        return Err(format!(
-            "app_name '{value}' must match [a-z0-9._-] and be 1..=64 chars"
-        ));
-    }
-    Ok(())
-}
-
-/// Checks a user identifier: length cap, no control characters.
-pub fn user_id(value: &str) -> Result<(), String> {
-    if value.len() > MAX_USER_ID_LEN {
-        return Err(format!("user_id exceeds {MAX_USER_ID_LEN} chars"));
-    }
-    if value.chars().any(char::is_control) {
-        return Err("user_id contains control characters".to_string());
-    }
-    Ok(())
-}
-
 /// Checks a Docker container name.
 pub fn container(value: &str) -> Result<(), String> {
     if !container_re().is_match(value) {
         return Err(format!(
-            "container '{value}' must match [A-Za-z0-9._-] and be 1..=64 chars"
+            "container '{value}' must match [A-Za-z0-9._-] and be 1..={MAX_TOKEN_LEN} chars"
         ));
     }
     Ok(())
@@ -120,7 +60,7 @@ pub fn stream(value: &str) -> Result<(), String> {
 pub fn service_name(value: &str) -> Result<(), String> {
     if !container_re().is_match(value) {
         return Err(format!(
-            "service_name '{value}' must match [A-Za-z0-9._-] and be 1..=64 chars"
+            "service_name '{value}' must match [A-Za-z0-9._-] and be 1..={MAX_TOKEN_LEN} chars"
         ));
     }
     Ok(())
@@ -129,19 +69,19 @@ pub fn service_name(value: &str) -> Result<(), String> {
 /// Checks a service `unit_type` token (e.g. `nginx-vhost`).
 pub fn unit_type(value: &str) -> Result<(), String> {
     if value.is_empty()
-        || value.len() > MAX_EVENT_TYPE_LEN
+        || value.len() > MAX_TOKEN_LEN
         || !value
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
     {
         return Err(format!(
-            "unit_type '{value}' must be lowercase [a-z0-9-], 1..={MAX_EVENT_TYPE_LEN} chars"
+            "unit_type '{value}' must be lowercase [a-z0-9-], 1..={MAX_TOKEN_LEN} chars"
         ));
     }
     Ok(())
 }
 
-/// Checks a stored `level` token against the agent vocabulary.
+/// Checks a stored `level` token against the daemon vocabulary.
 pub fn level(value: &str) -> Result<(), String> {
     if !LEVELS.contains(&value) {
         return Err(format!("level '{value}' not in {LEVELS:?}"));
@@ -149,7 +89,7 @@ pub fn level(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks a stored `threat_level` token against the agent vocabulary.
+/// Checks a stored `threat_level` token against the daemon vocabulary.
 pub fn threat_level(value: &str) -> Result<(), String> {
     if !THREAT_LEVELS.contains(&value) {
         return Err(format!("threat_level '{value}' not in {THREAT_LEVELS:?}"));
@@ -164,7 +104,7 @@ pub fn threat_categories(values: &[String]) -> Result<(), String> {
     }
     for value in values {
         if value.is_empty()
-            || value.len() > MAX_EVENT_TYPE_LEN
+            || value.len() > MAX_TOKEN_LEN
             || !value
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
@@ -199,8 +139,8 @@ pub fn request_path(value: &str) -> Result<(), String> {
 
 /// Checks an optional short free-text field (noise reason, vhost).
 pub fn short_text(value: &str, name: &str) -> Result<(), String> {
-    if value.len() > MAX_USER_ID_LEN {
-        return Err(format!("{name} exceeds {MAX_USER_ID_LEN} chars"));
+    if value.len() > MAX_SHORT_TEXT_LEN {
+        return Err(format!("{name} exceeds {MAX_SHORT_TEXT_LEN} chars"));
     }
     if value.chars().any(char::is_control) {
         return Err(format!("{name} contains control characters"));
@@ -227,7 +167,7 @@ pub fn timestamp(ts: DateTime<Utc>, now: DateTime<Utc>) -> Result<(), String> {
     Ok(())
 }
 
-/// Normalizes an agent log message: strips the trailing newline, truncates
+/// Normalizes a forwarded log message: strips the trailing newline, truncates
 /// to `MAX_MESSAGE_BYTES` at a char boundary, and marks truncation.
 #[must_use]
 pub fn sanitize_message(raw: &str) -> String {
@@ -244,20 +184,33 @@ pub fn sanitize_message(raw: &str) -> String {
     format!("{}…", &trimmed[..end])
 }
 
-/// Validates a page size (`limit`) for list endpoints.
-pub fn limit(value: i64) -> Result<i64, String> {
-    if !(MIN_LIMIT..=MAX_LIMIT).contains(&value) {
-        return Err(format!("limit must be between {MIN_LIMIT} and {MAX_LIMIT}"));
-    }
-    Ok(value)
-}
-
-/// Validates a pagination offset.
-pub fn offset(value: i64) -> Result<i64, String> {
-    if !(0..=MAX_OFFSET).contains(&value) {
-        return Err(format!("offset must be between 0 and {MAX_OFFSET}"));
-    }
-    Ok(value)
+/// Checks one relayed telemetry event: the shared rules of
+/// [`check_relayed_event`] (the same limits the daemon's beacon route
+/// applies), then the hub's timestamp window. Never echoes label values in
+/// the error.
+pub fn telemetry_event(
+    event: &crate::hub::pb::TelemetryEvent,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    check_relayed_event(
+        RelayedEvent {
+            app: &event.app,
+            session: &event.session,
+            name: &event.name,
+            app_version: &event.app_version,
+            visitor: event.visitor.as_deref(),
+            browser: &event.browser,
+            os: &event.os,
+            labels: event.labels.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            measures: event.measures.iter().map(|(k, v)| (k.as_str(), *v)),
+        },
+        &Limits::default(),
+    )?;
+    let ts = Utc
+        .timestamp_millis_opt(event.timestamp_ms)
+        .single()
+        .ok_or("bad timestamp")?;
+    timestamp(ts, now)
 }
 
 #[cfg(test)]
@@ -269,74 +222,7 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 9, 9, 12, 0, 0).unwrap()
     }
 
-    // ---- event_type ----
-
-    #[test]
-    fn event_type_accepts_valid() {
-        for value in [
-            "user_login",
-            "cart_add",
-            "checkout_start",
-            "a",
-            "type.with.dots",
-            "x:y",
-        ] {
-            assert!(event_type(value, None).is_ok(), "{value}");
-        }
-    }
-
-    #[test]
-    fn event_type_rejects_xss_and_injection() {
-        for value in [
-            "<script>alert(1)</script>",
-            "user'; DROP TABLE app_events;--",
-            "user_login\n",
-            "USER_LOGIN",
-            "with space",
-            "",
-            "ümlaut",
-            "emoji🎉",
-        ] {
-            assert!(event_type(value, None).is_err(), "must reject '{value}'");
-        }
-    }
-
-    #[test]
-    fn event_type_rejects_overlong() {
-        let value = "a".repeat(65);
-        assert!(event_type(&value, None).is_err());
-        let value_ok = "a".repeat(64);
-        assert!(event_type(&value_ok, None).is_ok());
-    }
-
-    #[test]
-    fn event_type_allowlist_enforced_when_nonempty() {
-        let allow = vec!["user_login".to_string()];
-        assert!(event_type("user_login", Some(&allow)).is_ok());
-        assert!(event_type("cart_add", Some(&allow)).is_err());
-        // Empty allowlist = no restriction beyond charset.
-        assert!(event_type("cart_add", Some(&[])).is_ok());
-    }
-
-    // ---- app_name / user_id / container / stream ----
-
-    #[test]
-    fn app_name_valid() {
-        assert!(app_name("globalware").is_ok());
-        assert!(app_name("app.v2-beta").is_ok());
-        assert!(app_name("").is_err());
-        assert!(app_name("App").is_err());
-        assert!(app_name("a; drop").is_err());
-    }
-
-    #[test]
-    fn user_id_rules() {
-        assert!(user_id("550e8400-e29b-41d4-a716-446655440000").is_ok());
-        assert!(user_id(&"x".repeat(128)).is_ok());
-        assert!(user_id(&"x".repeat(129)).is_err());
-        assert!(user_id("bad\u{0}id").is_err());
-        assert!(user_id("bad\nid").is_err());
-    }
+    // ---- container / stream ----
 
     #[test]
     fn container_rules() {
@@ -469,27 +355,7 @@ mod tests {
     #[test]
     fn short_text_rules() {
         assert!(short_text("health check", "noise_reason").is_ok());
-        assert!(short_text(&"x".repeat(MAX_USER_ID_LEN + 1), "x").is_err());
+        assert!(short_text(&"x".repeat(MAX_SHORT_TEXT_LEN + 1), "x").is_err());
         assert!(short_text("bad\0", "x").is_err());
-    }
-
-    // ---- pagination ----
-
-    #[test]
-    fn limit_bounds() {
-        assert_eq!(limit(1).unwrap(), 1);
-        assert_eq!(limit(50).unwrap(), 50);
-        assert_eq!(limit(200).unwrap(), 200);
-        assert!(limit(0).is_err());
-        assert!(limit(-1).is_err());
-        assert!(limit(201).is_err());
-    }
-
-    #[test]
-    fn offset_bounds() {
-        assert_eq!(offset(0).unwrap(), 0);
-        assert_eq!(offset(100_000).unwrap(), 100_000);
-        assert!(offset(-1).is_err());
-        assert!(offset(100_001).is_err());
     }
 }

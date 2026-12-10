@@ -55,13 +55,13 @@ mod tests {
     /// An existing file is parsed; its values override the defaults.
     #[test]
     fn test_load_config_reads_existing_file() {
-        let yaml = "journalctl:\n  enabled: true\n  services:\n    - my-app.service\n";
+        let yaml = "daemon:\n  enabled: true\n  containers:\n    - my-app\n";
         let mut file = NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut file, yaml.as_bytes()).unwrap();
 
         let config = load_config(file.path()).expect("valid file loads");
-        assert!(config.journalctl.enabled);
-        assert_eq!(config.journalctl.services, vec!["my-app.service"]);
+        assert!(config.daemon.enabled);
+        assert_eq!(config.daemon.containers, vec!["my-app"]);
     }
 
     /// Malformed YAML is a config error, not a panic.
