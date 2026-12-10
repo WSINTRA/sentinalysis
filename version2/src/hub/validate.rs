@@ -8,6 +8,8 @@ use chrono::{DateTime, TimeZone, Utc};
 use regex::Regex;
 use std::sync::OnceLock;
 
+use crate::telemetry::envelope::{Limits, RelayedEvent, check_relayed_event};
+
 /// Maximum characters for a name/token (service, unit type, container).
 pub const MAX_TOKEN_LEN: usize = 64;
 /// Maximum characters for a short free-text field (noise reason, vhost).
@@ -182,59 +184,28 @@ pub fn sanitize_message(raw: &str) -> String {
     format!("{}…", &trimmed[..end])
 }
 
-/// Checks one relayed telemetry event against the same limits the
-/// daemon's beacon route applies (a daemon is trusted to relay, not to be
-/// correct). Never echoes label values in the error.
+/// Checks one relayed telemetry event: the shared rules of
+/// [`check_relayed_event`] (the same limits the daemon's beacon route
+/// applies), then the hub's timestamp window. Never echoes label values in
+/// the error.
 pub fn telemetry_event(
     event: &crate::hub::pb::TelemetryEvent,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
-    use crate::telemetry::envelope::{Limits, is_valid_key, is_valid_name, is_valid_session};
-    use crate::telemetry::visitor::is_valid_visitor;
-    let limits = Limits::default();
-    crate::telemetry::validate_app_name(&event.app)?;
-    if !is_valid_session(&event.session) {
-        return Err("bad session id".into());
-    }
-    if !is_valid_name(&event.name, limits.max_name_len) {
-        return Err("bad event name".into());
-    }
-    if event.app_version.is_empty()
-        || event.app_version.len() > limits.max_version_len
-        || event.app_version.chars().any(char::is_control)
-    {
-        return Err("bad app_version".into());
-    }
-    if event
-        .visitor
-        .as_deref()
-        .is_some_and(|v| !is_valid_visitor(v))
-    {
-        return Err("bad visitor hash".into());
-    }
-    for family in [&event.browser, &event.os] {
-        if family.is_empty() || family.len() > 16 || !family.bytes().all(|b| b.is_ascii_lowercase())
-        {
-            return Err("bad browser/os family".into());
-        }
-    }
-    if event.labels.len() > limits.max_labels || event.measures.len() > limits.max_measures {
-        return Err("too many labels or measures".into());
-    }
-    if event
-        .labels
-        .iter()
-        .any(|(k, v)| !is_valid_key(k) || v.chars().count() > limits.max_label_chars)
-    {
-        return Err("bad label".into());
-    }
-    if event
-        .measures
-        .iter()
-        .any(|(k, v)| !is_valid_key(k) || !v.is_finite())
-    {
-        return Err("bad measure".into());
-    }
+    check_relayed_event(
+        RelayedEvent {
+            app: &event.app,
+            session: &event.session,
+            name: &event.name,
+            app_version: &event.app_version,
+            visitor: event.visitor.as_deref(),
+            browser: &event.browser,
+            os: &event.os,
+            labels: event.labels.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            measures: event.measures.iter().map(|(k, v)| (k.as_str(), *v)),
+        },
+        &Limits::default(),
+    )?;
     let ts = Utc
         .timestamp_millis_opt(event.timestamp_ms)
         .single()

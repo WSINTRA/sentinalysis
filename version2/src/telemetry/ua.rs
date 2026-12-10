@@ -12,6 +12,19 @@ pub struct UaClass {
     pub is_bot: bool,
 }
 
+/// Longest browser or OS family name accepted from a relay. Every name
+/// [`classify`] returns is shorter (`chromeos` is the longest).
+pub const MAX_FAMILY_LEN: usize = 16;
+
+/// A browser or OS family: 1..=[`MAX_FAMILY_LEN`] lowercase ASCII letters,
+/// the shape of every name [`classify`] returns.
+#[must_use]
+pub fn is_valid_family(family: &str) -> bool {
+    !family.is_empty()
+        && family.len() <= MAX_FAMILY_LEN
+        && family.bytes().all(|b| b.is_ascii_lowercase())
+}
+
 /// Lowercase substrings that mark automated clients (crawlers, link
 /// previews, headless browsers, audit tools, HTTP libraries).
 const BOT_MARKERS: &[&str] = &[
@@ -168,5 +181,34 @@ mod tests {
     #[test]
     fn test_classify_missing_ua_is_bot() {
         assert!(classify(None).is_bot);
+    }
+
+    #[test]
+    fn test_every_family_name_is_valid() {
+        let uas = [
+            "edg/",
+            "opr/",
+            "samsungbrowser",
+            "firefox/",
+            "chrome/",
+            "safari/ version/",
+            "",
+            "xbox",
+            "windows",
+            "iphone",
+            "android",
+            "cros",
+            "macintosh",
+            "linux",
+        ];
+        for ua in uas {
+            let class = classify(Some(&format!("mozilla/5.0 {ua}")));
+            assert!(is_valid_family(class.browser), "{}", class.browser);
+            assert!(is_valid_family(class.os), "{}", class.os);
+        }
+        assert!(!is_valid_family(""));
+        assert!(!is_valid_family("Chrome"));
+        assert!(!is_valid_family("chrome2"));
+        assert!(!is_valid_family(&"a".repeat(MAX_FAMILY_LEN + 1)));
     }
 }

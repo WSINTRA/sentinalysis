@@ -26,6 +26,10 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::app::validate_app_name;
+use super::ua::is_valid_family;
+use super::visitor::is_valid_visitor;
+
 /// The only envelope version accepted.
 pub const SCHEMA_VERSION: u64 = 1;
 
@@ -229,14 +233,16 @@ pub fn is_valid_session(sid: &str) -> bool {
 /// characters is refused.
 fn valid_version(ver: &str, limits: &Limits) -> Option<String> {
     let ver = ver.trim();
-    if ver.len() > limits.max_version_len || ver.chars().any(char::is_control) {
-        return None;
+    if ver.is_empty() {
+        return Some("unknown".into());
     }
-    Some(if ver.is_empty() {
-        "unknown".into()
-    } else {
-        ver.into()
-    })
+    is_valid_app_version(ver, limits.max_version_len).then(|| ver.into())
+}
+
+/// An app version as forwarded: 1..=`max_len` bytes, no control characters.
+#[must_use]
+pub fn is_valid_app_version(ver: &str, max_len: usize) -> bool {
+    !ver.is_empty() && ver.len() <= max_len && !ver.chars().any(char::is_control)
 }
 
 /// An event name is `[a-z][a-z0-9_.:-]*`, at most `max_len` bytes.
@@ -268,6 +274,66 @@ pub fn is_valid_key(key: &str) -> bool {
         && field.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
         && word(field)
         && child.is_none_or(word)
+}
+
+/// One event as a daemon relayed it, borrowed field by field so this
+/// module stays free of wire types. `labels` and `measures` iterate the
+/// event's maps.
+#[derive(Debug, Clone)]
+pub struct RelayedEvent<'a, L, M> {
+    pub app: &'a str,
+    pub session: &'a str,
+    pub name: &'a str,
+    pub app_version: &'a str,
+    pub visitor: Option<&'a str>,
+    pub browser: &'a str,
+    pub os: &'a str,
+    pub labels: L,
+    pub measures: M,
+}
+
+/// Checks a relayed event against what [`validate_envelope`] guarantees
+/// for every event it builds: a daemon is trusted to relay, not to be
+/// correct. The timestamp window is the receiver's policy and is not
+/// checked here. Never echoes label values in the error.
+///
+/// # Errors
+/// A short reason for the first rule broken.
+pub fn check_relayed_event<'a, L, M>(
+    event: RelayedEvent<'a, L, M>,
+    limits: &Limits,
+) -> Result<(), String>
+where
+    L: ExactSizeIterator<Item = (&'a str, &'a str)>,
+    M: ExactSizeIterator<Item = (&'a str, f64)>,
+{
+    validate_app_name(event.app)?;
+    if !is_valid_session(event.session) {
+        return Err("bad session id".into());
+    }
+    if !is_valid_name(event.name, limits.max_name_len) {
+        return Err("bad event name".into());
+    }
+    if !is_valid_app_version(event.app_version, limits.max_version_len) {
+        return Err("bad app_version".into());
+    }
+    if event.visitor.is_some_and(|v| !is_valid_visitor(v)) {
+        return Err("bad visitor hash".into());
+    }
+    if !(is_valid_family(event.browser) && is_valid_family(event.os)) {
+        return Err("bad browser/os family".into());
+    }
+    let (mut labels, mut measures) = (event.labels, event.measures);
+    if labels.len() > limits.max_labels || measures.len() > limits.max_measures {
+        return Err("too many labels or measures".into());
+    }
+    if labels.any(|(k, v)| !is_valid_key(k) || v.chars().count() > limits.max_label_chars) {
+        return Err("bad label".into());
+    }
+    if measures.any(|(k, v)| !is_valid_key(k) || !v.is_finite()) {
+        return Err("bad measure".into());
+    }
+    Ok(())
 }
 
 type Checked = (String, i64, BTreeMap<String, f64>, BTreeMap<String, String>);
@@ -428,6 +494,125 @@ mod tests {
         assert_eq!(end.labels["eggs"], "clocks,derby");
         assert!((end.measures["errs.9f3c21aa"] - 3.0).abs() < f64::EPSILON);
         assert_eq!(end.idx, 2);
+    }
+
+    fn relayed(
+        e: &BeaconEvent,
+    ) -> RelayedEvent<
+        '_,
+        impl ExactSizeIterator<Item = (&str, &str)>,
+        impl ExactSizeIterator<Item = (&str, f64)>,
+    > {
+        RelayedEvent {
+            app: &e.app,
+            session: &e.session,
+            name: &e.name,
+            app_version: &e.app_version,
+            visitor: e.visitor.as_deref(),
+            browser: &e.browser,
+            os: &e.os,
+            labels: e.labels.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            measures: e.measures.iter().map(|(k, v)| (k.as_str(), *v)),
+        }
+    }
+
+    fn good_event() -> BeaconEvent {
+        let long = "x".repeat(500);
+        run(&batch(
+            &json!([{ "k": "start", "t": 4_000, "dpr": 2, "src": { "s": long } }]),
+        ))
+        .unwrap()
+        .events
+        .remove(0)
+    }
+
+    #[test]
+    fn test_validated_events_pass_the_relay_check() {
+        let limits = Limits::default();
+        let out = run(&batch(&json!([
+            { "k": "start", "t": 4_000, "dpr": 2, "src": { "s": "instagram", "ref": "l.instagram.com" } },
+            { "k": "load", "t": 5_000, "ok": true, "ms": { "wasm": 4020, "assets": 9100 } },
+            { "k": "end", "t": 9_000, "eggs": ["clocks", "derby"], "long": "y".repeat(900) }
+        ])))
+        .unwrap();
+        assert_eq!(out.events.len(), 3);
+        for e in &out.events {
+            assert_eq!(check_relayed_event(relayed(e), &limits), Ok(()));
+        }
+        let empty_ver = json!({ "v": 1, "sid": "q7Z2mX0bYk4uTn1a", "evs": [{ "k": "start" }] });
+        let e = &run(&empty_ver).unwrap().events[0];
+        assert_eq!(e.app_version, "unknown");
+        assert_eq!(check_relayed_event(relayed(e), &limits), Ok(()));
+    }
+
+    #[test]
+    fn test_relay_check_rejects_each_broken_rule() {
+        type Break = fn(&mut BeaconEvent);
+        let limits = Limits::default();
+        let cases: Vec<(Break, &str)> = vec![
+            (|e| e.session = "short".into(), "bad session id"),
+            (|e| e.name = "Start".into(), "bad event name"),
+            (|e| e.app_version = String::new(), "bad app_version"),
+            (|e| e.app_version = "v\n1".into(), "bad app_version"),
+            (|e| e.app_version = "v".repeat(41), "bad app_version"),
+            (|e| e.visitor = Some("NOTHEX".into()), "bad visitor hash"),
+            (|e| e.browser = "Chrome".into(), "bad browser/os family"),
+            (
+                |e| e.os = "x".repeat(crate::telemetry::ua::MAX_FAMILY_LEN + 1),
+                "bad browser/os family",
+            ),
+            (|e| e.os = String::new(), "bad browser/os family"),
+            (
+                |e| {
+                    e.labels
+                        .extend((0..25).map(|i| (format!("l{i}"), "x".into())));
+                },
+                "too many labels or measures",
+            ),
+            (
+                |e| e.measures.extend((0..25).map(|i| (format!("m{i}"), 1.0))),
+                "too many labels or measures",
+            ),
+            (
+                |e| {
+                    e.labels.insert("Bad".into(), "x".into());
+                },
+                "bad label",
+            ),
+            (
+                |e| {
+                    e.labels.insert("ok".into(), "x".repeat(201));
+                },
+                "bad label",
+            ),
+            (
+                |e| {
+                    e.measures.insert("bad key".into(), 1.0);
+                },
+                "bad measure",
+            ),
+            (
+                |e| {
+                    e.measures.insert("nan".into(), f64::NAN);
+                },
+                "bad measure",
+            ),
+        ];
+        for (break_it, reason) in cases {
+            let mut e = good_event();
+            break_it(&mut e);
+            assert_eq!(
+                check_relayed_event(relayed(&e), &limits),
+                Err(reason.to_string())
+            );
+        }
+        let mut e = good_event();
+        e.app = "Bad App".into();
+        assert!(
+            check_relayed_event(relayed(&e), &limits)
+                .unwrap_err()
+                .starts_with("app 'Bad App'")
+        );
     }
 
     #[test]
