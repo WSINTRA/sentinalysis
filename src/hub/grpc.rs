@@ -118,6 +118,19 @@ fn ts_from_ms(ms: i64) -> chrono::DateTime<Utc> {
         .unwrap_or_else(Utc::now)
 }
 
+/// A free-text field cut to the most the hub keeps, with a `…` marker.
+fn clamp_field(value: &str, max_bytes: usize) -> String {
+    let clamped = crate::wire::clamp_utf8(value, max_bytes);
+    if clamped.len() < value.len() {
+        tracing::debug!(
+            field_bytes = value.len(),
+            max_bytes,
+            "clamped an overlong optional field"
+        );
+    }
+    clamped
+}
+
 /// Validates a metric point; returns the DB-ready struct or a reject reason.
 fn validate_point(point: &MetricPoint, hostname: &str) -> Result<InsertSystemMetric, String> {
     let timestamp = ts_from_ms(point.timestamp_ms);
@@ -200,13 +213,23 @@ fn validate_parsed_entry(parsed: &ParsedLogEntry, hostname: &str) -> Result<Pars
     validate::threat_categories(&parsed.threat_categories)?;
     let message = validate::sanitize_message(&parsed.message);
     let raw_line = parsed.raw_line.as_deref().map(validate::sanitize_message);
+    // Overlong optional fields are clamped, not refused: dropping the whole
+    // entry would let a long URL hide a classified attack.
+    let request_path = parsed
+        .request_path
+        .as_deref()
+        .map(|path| clamp_field(path, validate::MAX_PATH_LEN));
+    let noise_reason = parsed
+        .noise_reason
+        .as_deref()
+        .map(|reason| clamp_field(reason, validate::MAX_SHORT_TEXT_LEN));
     if let Some(ip) = &parsed.client_ip {
         validate::client_ip(ip)?;
     }
-    if let Some(path) = &parsed.request_path {
+    if let Some(path) = &request_path {
         validate::request_path(path)?;
     }
-    if let Some(reason) = &parsed.noise_reason {
+    if let Some(reason) = &noise_reason {
         validate::short_text(reason, "noise_reason")?;
     }
     let status_code = parsed.status_code.unwrap_or(0);
@@ -233,7 +256,7 @@ fn validate_parsed_entry(parsed: &ParsedLogEntry, hostname: &str) -> Result<Pars
             message,
             raw_line,
             client_ip: parsed.client_ip.clone(),
-            request_path: parsed.request_path.clone(),
+            request_path,
             status_code: if status_code == 0 {
                 None // proto3 sentinel: 0 means "unset"
             } else {
@@ -241,7 +264,7 @@ fn validate_parsed_entry(parsed: &ParsedLogEntry, hostname: &str) -> Result<Pars
             },
             response_time_ms: parsed.response_time_ms,
             is_noise: parsed.is_noise,
-            noise_reason: parsed.noise_reason.clone(),
+            noise_reason,
             threat_level: parsed.threat_level.clone(),
             threat_categories: parsed.threat_categories.clone(),
             source_host: Some(hostname.into()),
@@ -574,6 +597,25 @@ mod tests {
         let mut e = parsed_entry();
         e.timestamp_ms = (Utc::now() + chrono::Duration::hours(2)).timestamp_millis();
         assert!(validate_parsed_entry(&e, "h").is_err());
+    }
+
+    /// An old or buggy daemon may send more than the hub keeps. The entry
+    /// survives with the field clamped: refusing it would let a long URL
+    /// or user agent hide a classified attack.
+    #[test]
+    fn test_validate_parsed_entry_clamps_overlong_optional_fields() {
+        let mut e = parsed_entry();
+        e.request_path = Some(format!("/users?id=1 {}", "x".repeat(3000)));
+        e.noise_reason = Some(format!("bot: {}", "x".repeat(300)));
+        let ingest = validate_parsed_entry(&e, "h").unwrap();
+        let path = ingest.entry.request_path.unwrap();
+        assert!(path.starts_with("/users?id=1 "));
+        assert!(path.ends_with('…'));
+        assert!(path.len() <= validate::MAX_PATH_LEN);
+        let reason = ingest.entry.noise_reason.unwrap();
+        assert!(reason.ends_with('…'));
+        assert!(reason.len() <= validate::MAX_SHORT_TEXT_LEN);
+        assert_eq!(ingest.entry.threat_level, "high");
     }
 
     #[test]

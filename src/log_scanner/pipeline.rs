@@ -256,7 +256,13 @@ impl Pipeline {
                 message: entry.message,
                 raw_line: if is_noise { None } else { Some(entry.raw) },
                 client_ip: entry.metadata.client_ip.map(|ip| ip.to_string()),
-                request_path: entry.metadata.request_path,
+                // Classified on the full path above; stored within the
+                // hub's limit so a long URL cannot get the entry dropped.
+                request_path: entry
+                    .metadata
+                    .request_path
+                    .as_deref()
+                    .map(|path| crate::wire::clamp_utf8(path, crate::wire::MAX_REQUEST_PATH_BYTES)),
                 status_code: entry.metadata.status_code.map(|s| s as i16),
                 response_time_ms: entry.metadata.response_time_ms.map(|ms| ms as i64),
                 is_noise,
@@ -467,6 +473,28 @@ mod tests {
         assert!(entry.is_noise);
         assert!(entry.raw_line.is_none());
         assert!(entry.noise_reason.is_some());
+    }
+
+    /// A very long URL is classified on its full length and then stored
+    /// within the hub's path limit, so the hub keeps the entry.
+    #[tokio::test]
+    async fn test_overlong_request_path_is_clamped_but_still_classified() {
+        let p = pipeline();
+        let path = format!("/download?file=../../../etc/passwd{}", "x".repeat(3000));
+        let raw = format!(
+            "203.0.113.9 - - [01/Jan/2025:00:00:00 +0000] \"GET {path} HTTP/1.1\" 404 0 \
+             \"-\" \"curl/8.0\" \"app.example.com\" 0.01"
+        );
+        let line = tail_line("app.example.com-access.log", &raw);
+
+        let entry = p.process_line(&line).await.unwrap().unwrap();
+
+        assert_eq!(entry.threat_level, "high");
+        assert_eq!(entry.threat_categories, vec!["path-traversal"]);
+        let stored = entry.request_path.unwrap();
+        assert!(stored.starts_with("/download?file=../../../etc/passwd"));
+        assert!(stored.ends_with('…'));
+        assert!(stored.len() <= crate::wire::MAX_REQUEST_PATH_BYTES);
     }
 
     #[tokio::test]

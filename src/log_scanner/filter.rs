@@ -23,7 +23,9 @@ pub struct NoiseFilter {
     excluded_ips: Vec<IpAddr>,
     health_check_paths: Vec<String>,
     static_asset_pattern: Arc<Regex>,
-    bot_user_agents: Vec<Arc<Regex>>,
+    /// Each configured bot marker with its pattern: the marker names the
+    /// reason, so a visitor's user-agent string is never stored.
+    bot_user_agents: Vec<(String, Arc<Regex>)>,
     scanner_paths: Arc<Regex>,
 }
 
@@ -68,11 +70,12 @@ impl NoiseFilter {
         let bot_user_agents = config
             .known_bot_user_agents
             .iter()
-            .map(|ua| {
-                Arc::new(
-                    Regex::new(&regex::escape(ua))
+            .map(|marker| {
+                let pattern = Arc::new(
+                    Regex::new(&regex::escape(marker))
                         .expect("escaped user agent string is a valid regex"),
-                )
+                );
+                (marker.clone(), pattern)
             })
             .collect();
 
@@ -129,9 +132,10 @@ impl NoiseFilter {
         }
 
         if let Some(ref ua) = entry.metadata.user_agent {
-            for bot_pattern in &self.bot_user_agents {
+            for (marker, bot_pattern) in &self.bot_user_agents {
                 if bot_pattern.is_match(ua) {
-                    return FilterResult::Aggregate(format!("bot: {ua}"));
+                    // The configured marker, never the request's own string.
+                    return FilterResult::Aggregate(format!("bot: {marker}"));
                 }
             }
         }
@@ -277,8 +281,26 @@ mod tests {
         );
         assert_eq!(
             filter.evaluate(&entry),
-            FilterResult::Aggregate("bot: Mozilla/5.0 (compatible; Googlebot/2.1)".to_string())
+            FilterResult::Aggregate("bot: Googlebot".to_string())
         );
+    }
+
+    /// The reason names the configured marker only: the request's own
+    /// user-agent string is neither stored nor able to make the hub drop
+    /// the entry for length.
+    #[test]
+    fn test_bot_reason_names_the_marker_not_the_user_agent() {
+        let filter = NoiseFilter::new();
+        let ua = format!(
+            "Mozilla/5.0 (compatible; Googlebot/2.1) {}",
+            "x".repeat(300)
+        );
+        let entry = make_entry(IpAddr::from([66, 249, 65, 1]), "/", &ua, 200);
+        let FilterResult::Aggregate(reason) = filter.evaluate(&entry) else {
+            panic!("a bot user agent is noise");
+        };
+        assert_eq!(reason, "bot: Googlebot");
+        assert!(!reason.contains("Mozilla"));
     }
 
     #[rstest]

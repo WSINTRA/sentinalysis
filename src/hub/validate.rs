@@ -16,9 +16,9 @@ pub const MAX_TOKEN_LEN: usize = 64;
 pub const MAX_SHORT_TEXT_LEN: usize = 128;
 /// Maximum `message` length for a forwarded log line (truncated
 /// server-side).
-pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = crate::wire::MAX_MESSAGE_BYTES;
 /// Maximum characters for a request path / client IP / noise reason.
-pub const MAX_PATH_LEN: usize = 2048;
+pub const MAX_PATH_LEN: usize = crate::wire::MAX_REQUEST_PATH_BYTES;
 /// Accepted `level` values for forwarded parsed entries (the daemon's
 /// `LogLevel::as_str` vocabulary — validation only, no classification).
 pub const LEVELS: [&str; 6] = ["debug", "info", "warn", "error", "critical", "security"];
