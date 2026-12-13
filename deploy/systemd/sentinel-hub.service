@@ -20,20 +20,31 @@ RestartSec=5
 
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true
 ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
 LockPersonality=true
 MemoryDenyWriteExecute=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
 SystemCallFilter=@system-service
 SystemCallArchitectures=native
+# The hub speaks TCP (gRPC, HTTP, Postgres); nothing else.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 AmbientCapabilities=
+UMask=0077
+LimitNOFILE=4096
+TasksMax=128
+# Steady state is tens of MiB; argon2 verification needs about 20 MiB at a time.
+MemoryMax=512M
 # Config, env file and the TLS cert/key copies (see DEPLOY.md).
 ReadOnlyPaths=/etc/sentinel
 

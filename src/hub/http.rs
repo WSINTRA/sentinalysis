@@ -48,12 +48,15 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<HttpState>) {
         );
 }
 
-const SECURITY_HEADERS: [(&str, &str); 5] = [
+const SECURITY_HEADERS: [(&str, &str); 6] = [
     (
         "content-security-policy",
         "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
          connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'",
     ),
+    // Honoured by browsers only on the HTTPS connection nginx terminates in
+    // front; harmless on the loopback plain-HTTP hop.
+    ("strict-transport-security", "max-age=31536000"),
     ("x-content-type-options", "nosniff"),
     ("x-frame-options", "DENY"),
     ("referrer-policy", "no-referrer"),

@@ -29,6 +29,10 @@ async fn test_health_is_public() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        resp.headers().get("strict-transport-security").unwrap(),
+        "max-age=31536000"
+    );
 }
 
 #[actix_web::test]
