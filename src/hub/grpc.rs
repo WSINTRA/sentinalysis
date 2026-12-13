@@ -60,6 +60,14 @@ impl IngestService {
         self
     }
 
+    /// Uses `auth` instead of building its own authenticator. The hub
+    /// builds them up front so it can sweep their rate limiters.
+    #[must_use]
+    pub fn with_auth(mut self, auth: AuthService) -> Self {
+        self.auth = auth;
+        self
+    }
+
     /// Authenticates the request: extracts `x-api-key` metadata, applies
     /// the per-IP attempt budget, then verifies the key.
     // `tonic::Status` is the required error type of the handler trait.

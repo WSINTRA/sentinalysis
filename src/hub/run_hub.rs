@@ -39,19 +39,32 @@ pub async fn run(pool: PgPool, config: crate::config::Config) -> Result<(), Sent
 
     let cancel = CancellationToken::new();
 
+    // Two authenticators with separate caches and attempt budgets: dashboard
+    // use never spends a daemon's. Built here so their rate limiters can be
+    // swept for addresses that have gone quiet.
+    let grpc_auth = AuthService::with_pool(pool.clone());
+    let http_auth = AuthService::with_pool(pool.clone());
+    let limiter_task = tokio::spawn(sweep_limiters(
+        grpc_auth.clone(),
+        http_auth.clone(),
+        cancel.clone(),
+    ));
+
     // gRPC ingestion server.
     let grpc_addr = resolve_addr(&hub.grpc_host, hub.grpc_port)?;
     let stats = TelemetryStats::new();
-    let grpc_service =
-        IngestServer::new(IngestService::new(pool.clone()).with_stats(stats.clone()));
+    let grpc_service = IngestServer::new(
+        IngestService::new(pool.clone())
+            .with_auth(grpc_auth)
+            .with_stats(stats.clone()),
+    );
     let grpc_task = spawn_grpc(grpc_addr, grpc_service, tls, cancel.clone())?;
 
     // Telemetry read API + dashboard (loopback; nginx terminates TLS).
     let http_task = if hub.http.enabled {
         let addr = resolve_addr(&hub.http.host, hub.http.port)?;
         let http_state = Arc::new(HttpState {
-            // Its own attempt budget: dashboard use never spends a daemon's.
-            auth: AuthService::with_pool(pool.clone()),
+            auth: http_auth,
             telemetry: TelemetryRepository::new(pool.clone()),
             stats,
         });
@@ -76,7 +89,11 @@ pub async fn run(pool: PgPool, config: crate::config::Config) -> Result<(), Sent
     tracing::info!("hub shutting down");
 
     // Await task ends; individual task errors are logged, not fatal.
-    let mut tasks = vec![("grpc", grpc_task), ("retention", retention_task)];
+    let mut tasks = vec![
+        ("grpc", grpc_task),
+        ("retention", retention_task),
+        ("limiters", limiter_task),
+    ];
     if let Some(task) = http_task {
         tasks.push(("http", task));
     }
@@ -86,6 +103,26 @@ pub async fn run(pool: PgPool, config: crate::config::Config) -> Result<(), Sent
         }
     }
     Ok(())
+}
+
+/// How often the authentication rate limiters forget quiet addresses.
+const LIMITER_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Forgets rate-limit state for addresses that have gone quiet. Without it
+/// an unauthenticated caller rotating source addresses would grow the
+/// hub's memory for as long as it keeps sending.
+async fn sweep_limiters(grpc_auth: AuthService, http_auth: AuthService, cancel: CancellationToken) {
+    let mut interval = tokio::time::interval(LIMITER_SWEEP_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            _ = interval.tick() => {
+                grpc_auth.retain_recent();
+                http_auth.retain_recent();
+            }
+        }
+    }
 }
 
 /// Applies all migrations so a fresh Postgres is usable without manual

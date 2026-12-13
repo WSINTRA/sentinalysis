@@ -305,6 +305,13 @@ impl AuthService {
         self.cache.write().await.invalidate(key_id);
     }
 
+    /// Forgets rate-limit state for addresses that have gone quiet, so a
+    /// caller rotating source addresses cannot grow memory without bound.
+    /// Meant to be called periodically.
+    pub fn retain_recent(&self) {
+        self.ip_limiter.retain_recent();
+    }
+
     /// Per-IP budget check; callers apply this **before** parsing the key.
     ///
     /// # Errors
@@ -572,6 +579,23 @@ mod tests {
         );
         // Other IPs are unaffected.
         assert!(service.check_ip_budget("10.1.2.4").is_ok());
+    }
+
+    /// Sweeping the limiter must not free budget that is already spent.
+    #[tokio::test]
+    async fn test_retain_recent_keeps_spent_budget_spent() {
+        let pool = sqlx::PgPool::connect_lazy("postgresql://test:test@localhost/none").unwrap();
+        let service = AuthService::with_pool(pool);
+        for _ in 0..MAX_AUTH_ATTEMPTS_PER_MINUTE {
+            service.check_ip_budget("10.1.2.3").unwrap();
+        }
+
+        service.retain_recent();
+
+        assert_eq!(
+            service.check_ip_budget("10.1.2.3"),
+            Err(AuthError::RateLimited)
+        );
     }
 
     // ---- cache ----
