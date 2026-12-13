@@ -230,7 +230,7 @@ async fn test_read_api_with_reader_key() {
     let reader = key(&pool, &["read:telemetry"], None, &[]).await;
     let ingest_only = key(&pool, &["ingest:telemetry"], Some("pg-agent"), &[]).await;
     let state = web::Data::new(HttpState {
-        auth: AuthService::new(ApiKeyRepository::new(pool.clone())),
+        auth: AuthService::with_pool(pool.clone()),
         telemetry: TelemetryRepository::new(pool.clone()),
         stats: TelemetryStats::new(),
     });

@@ -5,11 +5,18 @@
 //! goes through the indexed, public `key_id` column so authentication
 //! costs one indexed read plus one argon2 verify — never a scan.
 
+use std::future::Future;
+use std::pin::Pin;
+
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::error::SentinelError;
+
+/// A boxed, `Send`, lifetime-bound future, so that [`KeyStore`] can be
+/// used as `dyn KeyStore` (the same shape as `LogSink`).
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Full key row as stored (never exposes the raw secret — only its
 /// argon2 `hash`).
@@ -50,9 +57,35 @@ pub struct InsertApiKey {
     pub telemetry_apps: Vec<String>,
 }
 
+/// What the hub's authentication needs from the key store. A trait so the
+/// authentication service can be exercised without a database.
+pub trait KeyStore: Send + Sync {
+    /// The active (non-revoked) key row for `key_id`.
+    fn find_active_by_key_id<'s>(
+        &'s self,
+        key_id: &'s str,
+    ) -> BoxFuture<'s, Result<Option<ApiKeyRow>, SentinelError>>;
+
+    /// Records that the key with id `id` was used.
+    fn touch_last_used(&self, id: Uuid) -> BoxFuture<'_, Result<(), SentinelError>>;
+}
+
 #[derive(Clone)]
 pub struct ApiKeyRepository {
     pool: PgPool,
+}
+
+impl KeyStore for ApiKeyRepository {
+    fn find_active_by_key_id<'s>(
+        &'s self,
+        key_id: &'s str,
+    ) -> BoxFuture<'s, Result<Option<ApiKeyRow>, SentinelError>> {
+        Box::pin(async move { ApiKeyRepository::find_active_by_key_id(self, key_id).await })
+    }
+
+    fn touch_last_used(&self, id: Uuid) -> BoxFuture<'_, Result<(), SentinelError>> {
+        Box::pin(async move { ApiKeyRepository::touch_last_used(self, id).await })
+    }
 }
 
 impl ApiKeyRepository {

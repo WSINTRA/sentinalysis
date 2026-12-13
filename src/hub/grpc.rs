@@ -12,7 +12,6 @@ use tonic::{Request, Response, Status};
 use crate::db::models::InsertLogEntry;
 use crate::db::models::InsertService;
 use crate::db::repositories::agent_repo::AgentRepository;
-use crate::db::repositories::api_key_repo::ApiKeyRepository;
 use crate::db::repositories::log_entry_repo::LogEntryRepository;
 use crate::db::repositories::service_repo::ServiceRepository;
 use crate::db::repositories::system_metric_repo::{InsertSystemMetric, SystemMetricRepository};
@@ -44,7 +43,7 @@ impl IngestService {
     #[must_use]
     pub fn new(pool: sqlx::PgPool) -> Self {
         Self {
-            auth: AuthService::new(ApiKeyRepository::new(pool.clone())),
+            auth: AuthService::with_pool(pool.clone()),
             agents: AgentRepository::new(pool.clone()),
             metrics: SystemMetricRepository::new(pool.clone()),
             logs: LogEntryRepository::new(pool.clone()),

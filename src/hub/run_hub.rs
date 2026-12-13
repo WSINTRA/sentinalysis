@@ -7,7 +7,6 @@ use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Identity, ServerTlsConfig};
 
-use crate::db::repositories::api_key_repo::ApiKeyRepository;
 use crate::db::repositories::telemetry_repo::TelemetryRepository;
 use crate::error::SentinelError;
 use crate::hub::auth::AuthService;
@@ -52,7 +51,7 @@ pub async fn run(pool: PgPool, config: crate::config::Config) -> Result<(), Sent
         let addr = resolve_addr(&hub.http.host, hub.http.port)?;
         let http_state = Arc::new(HttpState {
             // Its own attempt budget: dashboard use never spends a daemon's.
-            auth: AuthService::new(ApiKeyRepository::new(pool.clone())),
+            auth: AuthService::with_pool(pool.clone()),
             telemetry: TelemetryRepository::new(pool.clone()),
             stats,
         });

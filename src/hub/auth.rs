@@ -5,7 +5,9 @@
 //!
 //! 1. per-IP attempt rate limit (governor, 20/min) — before any hashing
 //! 2. format check `snt_<key_id>_<secret>` — rejects garbage in microseconds
-//! 3. cache lookup by `key_id` (60s TTL) — steady-state cost
+//! 3. cache lookup by a SHA-256 of the **whole presented key** (60s TTL) —
+//!    steady-state cost. The cache is never keyed by the public `key_id`:
+//!    a cache hit must still mean the caller presented the real secret.
 //! 4. indexed DB lookup by `key_id` — one row, no scan
 //! 5. argon2 verify — exactly one, only on cache miss
 //!
@@ -29,7 +31,7 @@ use std::num::NonZeroU32;
 use std::sync::OnceLock;
 use tokio::sync::RwLock;
 
-use crate::db::repositories::api_key_repo::{ApiKeyRepository, ApiKeyRow};
+use crate::db::repositories::api_key_repo::{ApiKeyRepository, ApiKeyRow, KeyStore};
 use crate::error::SentinelError;
 
 /// API-key wire format: `snt_<8 hex>_<43 base64url>`.
@@ -202,12 +204,15 @@ impl std::fmt::Display for AuthError {
 }
 
 struct CacheEntry {
+    /// The public id of the cached key, so `invalidate` can find it.
+    key_id: String,
     principal: Principal,
     inserted_at: Instant,
 }
 
-/// A small bounded FIFO cache: at this deployment's scale (a handful of
-/// keys) ordered-map eviction is sufficient and dependency-free.
+/// A small bounded FIFO cache, keyed by [`cache_key`]: at this deployment's
+/// scale (a handful of keys) ordered-map eviction is sufficient and
+/// dependency-free.
 struct VerifiedCache {
     map: std::collections::HashMap<String, CacheEntry>,
     order: std::collections::VecDeque<String>,
@@ -221,21 +226,22 @@ impl VerifiedCache {
         }
     }
 
-    fn get(&self, key_id: &str) -> Option<&Principal> {
-        let entry = self.map.get(key_id)?;
+    fn get(&self, cache_key: &str) -> Option<&Principal> {
+        let entry = self.map.get(cache_key)?;
         if entry.inserted_at.elapsed() > CACHE_TTL {
             return None; // expired; cleaned up on insert
         }
         Some(&entry.principal)
     }
 
-    fn insert(&mut self, key_id: String, principal: Principal) {
-        if !self.order.contains(&key_id) {
-            self.order.push_back(key_id.clone());
+    fn insert(&mut self, cache_key: String, key_id: String, principal: Principal) {
+        if !self.order.contains(&cache_key) {
+            self.order.push_back(cache_key.clone());
         }
         self.map.insert(
-            key_id,
+            cache_key,
             CacheEntry {
+                key_id,
                 principal,
                 inserted_at: Instant::now(),
             },
@@ -259,24 +265,24 @@ impl VerifiedCache {
     }
 
     fn invalidate(&mut self, key_id: &str) {
-        self.map.remove(key_id);
-        self.order.retain(|k| k != key_id);
+        self.map.retain(|_, entry| entry.key_id != key_id);
+        self.order.retain(|k| self.map.contains_key(k));
     }
 }
 
 /// The authentication service. Cheap to clone; shares cache and limiter.
 #[derive(Clone)]
 pub struct AuthService {
-    repo: ApiKeyRepository,
+    store: Arc<dyn KeyStore>,
     cache: Arc<RwLock<VerifiedCache>>,
     ip_limiter: Arc<RateLimiter<String, DashMapStateStore<String>, DefaultClock>>,
 }
 
 impl AuthService {
     #[must_use]
-    pub fn new(repo: ApiKeyRepository) -> Self {
+    pub fn new(store: Arc<dyn KeyStore>) -> Self {
         Self {
-            repo,
+            store,
             cache: Arc::new(RwLock::new(VerifiedCache::new())),
             ip_limiter: Arc::new(RateLimiter::keyed(
                 Quota::per_minute(NonZeroU32::new(MAX_AUTH_ATTEMPTS_PER_MINUTE).expect("non-zero"))
@@ -285,8 +291,16 @@ impl AuthService {
         }
     }
 
-    /// Removes a `key_id` from the verified cache so revocation takes
-    /// effect immediately (called by the `hub-key revoke` path).
+    /// An authentication service backed by the hub's Postgres pool.
+    #[must_use]
+    pub fn with_pool(pool: sqlx::PgPool) -> Self {
+        Self::new(Arc::new(ApiKeyRepository::new(pool)))
+    }
+
+    /// Forgets every cached principal of the key with this `key_id`, so a
+    /// revocation takes effect at once in **this** process. `hub-key revoke`
+    /// runs in another process and cannot reach this cache: there a revoked
+    /// key keeps working for at most the cache TTL.
     pub async fn invalidate(&self, key_id: &str) {
         self.cache.write().await.invalidate(key_id);
     }
@@ -307,13 +321,14 @@ impl AuthService {
     /// `AuthError` variants; storage failures wrap into `AuthError::Storage`.
     pub async fn authenticate(&self, raw_key: &str) -> Result<Principal, AuthError> {
         let key_id = parse_key_id(raw_key).ok_or(AuthError::Malformed)?;
+        let cache_key = cache_key(raw_key);
 
-        if let Some(principal) = self.cache.read().await.get(key_id) {
+        if let Some(principal) = self.cache.read().await.get(&cache_key) {
             return Ok(principal.clone());
         }
 
         let row = self
-            .repo
+            .store
             .find_active_by_key_id(key_id)
             .await
             .map_err(|e| AuthError::Storage(e.to_string()))?
@@ -325,16 +340,23 @@ impl AuthService {
         self.cache
             .write()
             .await
-            .insert(row.key_id.clone(), principal.clone());
+            .insert(cache_key, row.key_id.clone(), principal.clone());
         // Fire-and-forget usage stamping; failure is harmless.
-        let repo = self.repo.clone();
+        let store = Arc::clone(&self.store);
         let id = row.id;
         tokio::spawn(async move {
-            let _ = repo.touch_last_used(id).await;
+            let _ = store.touch_last_used(id).await;
         });
 
         Ok(principal)
     }
+}
+
+/// The cache key for a raw key: the SHA-256 of the whole presented string.
+/// A plain hash is enough because the secret is 256 random bits, so there
+/// is nothing to enumerate offline.
+fn cache_key(raw_key: &str) -> String {
+    hex_encode(&Sha256::digest(raw_key.as_bytes())[..])
 }
 
 /// Extracts the `key_id` from a format-valid key.
@@ -413,6 +435,7 @@ pub fn hash_key(raw_key: &str) -> Result<String, SentinelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::repositories::api_key_repo::BoxFuture;
 
     // ---- key format ----
 
@@ -539,7 +562,7 @@ mod tests {
     #[tokio::test]
     async fn ip_budget_blocks_after_limit() {
         let pool = sqlx::PgPool::connect_lazy("postgresql://test:test@localhost/none").unwrap();
-        let service = AuthService::new(ApiKeyRepository::new(pool));
+        let service = AuthService::with_pool(pool);
         for _ in 0..MAX_AUTH_ATTEMPTS_PER_MINUTE {
             assert!(service.check_ip_budget("10.1.2.3").is_ok());
         }
@@ -549,5 +572,109 @@ mod tests {
         );
         // Other IPs are unaffected.
         assert!(service.check_ip_budget("10.1.2.4").is_ok());
+    }
+
+    // ---- cache ----
+
+    /// A key store with fixed rows, so authentication runs without a
+    /// database.
+    struct FakeStore {
+        rows: Vec<ApiKeyRow>,
+    }
+
+    impl KeyStore for FakeStore {
+        fn find_active_by_key_id<'s>(
+            &'s self,
+            key_id: &'s str,
+        ) -> BoxFuture<'s, Result<Option<ApiKeyRow>, SentinelError>> {
+            Box::pin(async move { Ok(self.rows.iter().find(|r| r.key_id == key_id).cloned()) })
+        }
+
+        fn touch_last_used(&self, _id: uuid::Uuid) -> BoxFuture<'_, Result<(), SentinelError>> {
+            Box::pin(async move { Ok(()) })
+        }
+    }
+
+    /// A stored key for `agent`: the raw key and its row.
+    fn stored_key(agent: &str) -> (String, ApiKeyRow) {
+        let (raw, key_id) = generate_key();
+        let row = ApiKeyRow {
+            id: uuid::Uuid::new_v4(),
+            name: agent.into(),
+            hash: hash_key(&raw).unwrap(),
+            permissions: vec![Permission::IngestLogs.as_str().into()],
+            key_id,
+            agent_id: Some(agent.into()),
+            hostname: Some(agent.into()),
+            telemetry_apps: Vec::new(),
+            created_at: chrono::Utc::now(),
+            last_used_at: None,
+            revoked_at: None,
+        };
+        (raw, row)
+    }
+
+    fn service_with(rows: Vec<ApiKeyRow>) -> AuthService {
+        AuthService::new(Arc::new(FakeStore { rows }))
+    }
+
+    /// The cache is keyed by the whole key: once a real key is verified, a
+    /// different secret carrying the same public `key_id` must not be
+    /// served from the cache.
+    #[tokio::test]
+    async fn test_authenticate_forged_secret_with_cached_key_id_is_rejected() {
+        let (raw, row) = stored_key("vps1");
+        let service = service_with(vec![row]);
+        let principal = service.authenticate(&raw).await.unwrap();
+        assert_eq!(principal.bound_agent(), Ok(("vps1", "vps1")));
+
+        let forged = format!(
+            "{KEY_PREFIX}{}_{}",
+            parse_key_id(&raw).unwrap(),
+            "A".repeat(SECRET_LEN)
+        );
+        assert!(
+            is_wellformed(&forged),
+            "the forged key passes the format check"
+        );
+        assert!(matches!(
+            service.authenticate(&forged).await,
+            Err(AuthError::BadSignature)
+        ));
+
+        // The real key still works, from the cache.
+        service.authenticate(&raw).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_authenticate_forged_secret_without_cache_entry_is_rejected() {
+        let (raw, row) = stored_key("vps1");
+        let service = service_with(vec![row]);
+        let mut other = raw.clone();
+        let last = other.pop().unwrap();
+        other.push(if last == 'B' { 'C' } else { 'B' });
+        assert_ne!(other, raw);
+        assert!(matches!(
+            service.authenticate(&other).await,
+            Err(AuthError::BadSignature)
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_invalidate_key_id_removes_only_its_cache_entry() {
+        // (raw key, row) for two agents.
+        let first = stored_key("vps1");
+        let second = stored_key("vps2");
+        let service = service_with(vec![first.1, second.1]);
+        service.authenticate(&first.0).await.unwrap();
+        service.authenticate(&second.0).await.unwrap();
+        let (first_cache, second_cache) = (cache_key(&first.0), cache_key(&second.0));
+        assert!(service.cache.read().await.get(&first_cache).is_some());
+
+        service.invalidate(parse_key_id(&first.0).unwrap()).await;
+
+        let cache = service.cache.read().await;
+        assert!(cache.get(&first_cache).is_none());
+        assert!(cache.get(&second_cache).is_some());
     }
 }
