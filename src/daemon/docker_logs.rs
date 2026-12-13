@@ -165,17 +165,23 @@ fn read_new_lines(tailed: &mut Tailed) -> Vec<DockerLogLine> {
         return Vec::new();
     }
 
-    let mut buf = String::new();
-    if file.read_to_string(&mut buf).is_err() {
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
         return Vec::new();
     }
     tailed.offset = size;
 
-    buf.lines().filter_map(parse_envelope).collect()
+    // Lossy: one invalid byte must not stall this container's tail.
+    let text = String::from_utf8_lossy(&bytes);
+    let container = tailed.name.clone();
+    text.lines()
+        .filter_map(|line| parse_envelope(line, &container))
+        .collect()
 }
 
-/// One Docker JSON envelope line -> log line. Malformed lines are skipped.
-fn parse_envelope(raw: &str) -> Option<DockerLogLine> {
+/// One Docker JSON envelope line -> log line, tagged with its `container`.
+/// Malformed lines are skipped.
+fn parse_envelope(raw: &str, container: &str) -> Option<DockerLogLine> {
     #[derive(Deserialize)]
     struct Envelope {
         #[serde(default)]
@@ -199,13 +205,15 @@ fn parse_envelope(raw: &str) -> Option<DockerLogLine> {
 
     Some(DockerLogLine {
         timestamp_ms,
-        container: String::new(), // filled by the caller (container is known)
+        container: container.to_string(),
         stream: if envelope.stream.is_empty() {
             "stdout".into()
         } else {
             envelope.stream
         },
-        message: message.to_string(),
+        // The hub keeps at most this much of a message; cutting it here
+        // keeps one line from making a request too large.
+        message: crate::wire::truncate_utf8(message, crate::wire::MAX_MESSAGE_BYTES).to_string(),
     })
 }
 
@@ -219,11 +227,105 @@ pub fn tail_containers(
     start(containers, cancel).map_err(|e| std::io::Error::other(e.to_string()))
 }
 
-/// Test shim exposing envelope parsing with a container name attached.
-#[allow(dead_code)]
-fn parse_envelope_named(raw: &str, container: &str) -> Option<DockerLogLine> {
-    parse_envelope(raw).map(|mut line| {
-        line.container = container.to_string();
-        line
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// One line of a Docker `json-file` log.
+    fn line(log: &str) -> String {
+        format!(r#"{{"log":"{log}\n","stream":"stderr","time":"2026-12-13T10:00:00Z"}}"#)
+    }
+
+    #[test]
+    fn test_parse_envelope_names_the_container_and_cuts_long_messages() {
+        let parsed = parse_envelope(&line("hello"), "app").unwrap();
+        assert_eq!(parsed.container, "app");
+        assert_eq!(parsed.message, "hello");
+        assert_eq!(parsed.stream, "stderr");
+        assert_eq!(
+            parsed.timestamp_ms,
+            chrono::DateTime::parse_from_rfc3339("2026-12-13T10:00:00Z")
+                .unwrap()
+                .timestamp_millis()
+        );
+
+        let long = "x".repeat(crate::wire::MAX_MESSAGE_BYTES + 100);
+        let parsed = parse_envelope(&line(&long), "app").unwrap();
+        assert_eq!(parsed.message.len(), crate::wire::MAX_MESSAGE_BYTES);
+    }
+
+    #[test]
+    fn test_parse_envelope_skips_lines_without_a_log_field() {
+        assert!(parse_envelope("not json", "app").is_none());
+        assert!(parse_envelope(r#"{"stream":"stdout"}"#, "app").is_none());
+    }
+
+    #[test]
+    fn test_read_new_lines_names_the_container_and_follows_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, format!("{}\n", line("first"))).unwrap();
+        let mut tailed = Tailed {
+            name: "app".into(),
+            log_path: path.clone(),
+            offset: 0,
+        };
+
+        let lines = read_new_lines(&mut tailed);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].container, "app");
+        assert_eq!(lines[0].message, "first");
+        assert_eq!(
+            tailed.offset,
+            std::fs::metadata(&path).unwrap().len(),
+            "the offset moves to the end of what was read"
+        );
+
+        // Nothing appended: nothing returned.
+        assert!(read_new_lines(&mut tailed).is_empty());
+
+        // An append is read from the saved offset, under the same name.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(format!("{}\n", line("second")).as_bytes())
+            .unwrap();
+        drop(file);
+        let lines = read_new_lines(&mut tailed);
+        let messages: Vec<&str> = lines.iter().map(|l| l.message.as_str()).collect();
+        assert_eq!(messages, vec!["second"]);
+        assert!(lines.iter().all(|l| l.container == "app"));
+    }
+
+    #[test]
+    fn test_read_new_lines_after_truncation_resets_and_invalid_utf8_does_not_stall() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, format!("{}\n", line("before"))).unwrap();
+        let mut tailed = Tailed {
+            name: "app".into(),
+            log_path: path.clone(),
+            offset: 0,
+        };
+        assert_eq!(read_new_lines(&mut tailed).len(), 1);
+
+        // The file shrinks (log rotation): reading starts over.
+        std::fs::write(&path, b"\xff\xfe not json\n").unwrap();
+        assert!(read_new_lines(&mut tailed).is_empty());
+        assert_eq!(tailed.offset, std::fs::metadata(&path).unwrap().len());
+
+        // The invalid bytes did not stall the tail: the next line is read.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(format!("{}\n", line("after")).as_bytes())
+            .unwrap();
+        drop(file);
+        let lines = read_new_lines(&mut tailed);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].message, "after");
+    }
 }

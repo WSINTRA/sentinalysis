@@ -14,7 +14,7 @@ pub mod logs;
 pub mod metrics;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
@@ -22,6 +22,7 @@ use crate::config::{Config, DaemonConfig};
 use crate::error::SentinelError;
 use crate::hub::pb::ingest_client::IngestClient;
 use crate::hub::pb::{LogLine, LogsRequest, MetricPoint, MetricsRequest, TelemetryRequest};
+use crate::wire;
 use batcher::{BoundedBatcher, PendingLine};
 
 /// Runs the daemon until SIGINT/SIGTERM.
@@ -68,28 +69,7 @@ pub async fn run(config: Config) -> Result<(), SentinelError> {
     };
 
     let mut batcher = BoundedBatcher::new(daemon.log_buffer_max);
-
-    // Discover containers once; retry discovery on the next flush cycle if
-    // Docker wasn't ready at boot. The sync mpsc receiver is bridged into
-    // the main loop via a pump task.
-    let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<docker_logs::DockerLogLine>(1024);
-    match docker_logs::tail_containers(
-        std::path::Path::new(docker_logs::DEFAULT_DOCKER_ROOT),
-        &daemon.containers,
-        &cancel,
-    ) {
-        Ok(sync_rx) => {
-            tokio::spawn(async move {
-                let mut sync_rx = sync_rx;
-                while let Some(line) = sync_rx.recv().await {
-                    if log_tx.send(line).await.is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-        Err(e) => tracing::warn!("docker log discovery failed: {e}"),
-    }
+    let mut log_rx = spawn_docker_source(daemon, &cancel);
 
     let mut metrics_interval =
         tokio::time::interval(Duration::from_secs(daemon.metrics_interval_secs.max(1)));
@@ -99,6 +79,11 @@ pub async fn run(config: Config) -> Result<(), SentinelError> {
     // Cleared once the Docker channel closes (no containers, or the tail
     // ended) so the select arm is disabled instead of busy-looping.
     let mut docker_open = true;
+    // Set after a Docker send fails for a while: until then, new lines are
+    // buffered but not retried, so a hub outage costs at most one attempt
+    // per flush interval instead of one per line.
+    let mut log_backoff_until: Option<Instant> = None;
+    let log_backoff = Duration::from_secs(daemon.log_flush_interval_secs.max(1));
 
     loop {
         tokio::select! {
@@ -125,7 +110,14 @@ pub async fn run(config: Config) -> Result<(), SentinelError> {
                 }
             }
             _ = flush_interval.tick() => {
-                flush(&client, &mut batcher, daemon.log_batch_size).await;
+                flush_with_backoff(
+                    &client,
+                    &mut batcher,
+                    daemon.log_batch_size,
+                    log_backoff,
+                    &mut log_backoff_until,
+                )
+                .await;
             }
             line = log_rx.recv(), if docker_open => {
                 let Some(line) = line else {
@@ -140,8 +132,17 @@ pub async fn run(config: Config) -> Result<(), SentinelError> {
                     stream: line.stream.clone(),
                     message: line.message.clone(),
                 });
-                if batcher.len() >= daemon.log_batch_size {
-                    flush(&client, &mut batcher, daemon.log_batch_size).await;
+                if batcher.len() >= daemon.log_batch_size
+                    && log_backoff_until.is_none_or(|until| Instant::now() >= until)
+                {
+                    flush_with_backoff(
+                        &client,
+                        &mut batcher,
+                        daemon.log_batch_size,
+                        log_backoff,
+                        &mut log_backoff_until,
+                    )
+                    .await;
                 }
             }
         }
@@ -181,38 +182,149 @@ fn spawn_signal_handler(cancel: CancellationToken) {
     });
 }
 
-/// Flushes buffered lines (bounded per request).
-async fn flush(client: &HubClient, batcher: &mut BoundedBatcher, batch_size: usize) {
-    if batcher.is_empty() {
-        return;
+/// Starts tailing the configured containers (discovered once, at startup)
+/// and returns the channel their lines arrive on. It is closed at once when
+/// discovery fails: the daemon keeps running and logs the reason.
+fn spawn_docker_source(
+    daemon: &DaemonConfig,
+    cancel: &CancellationToken,
+) -> tokio::sync::mpsc::Receiver<docker_logs::DockerLogLine> {
+    let (log_tx, log_rx) = tokio::sync::mpsc::channel(1024);
+    match docker_logs::tail_containers(
+        std::path::Path::new(docker_logs::DEFAULT_DOCKER_ROOT),
+        &daemon.containers,
+        cancel,
+    ) {
+        Ok(sync_rx) => {
+            // The sync notify receiver is bridged into the tokio channel by
+            // a pump task.
+            tokio::spawn(async move {
+                let mut sync_rx = sync_rx;
+                while let Some(line) = sync_rx.recv().await {
+                    if log_tx.send(line).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        Err(e) => tracing::warn!("docker log discovery failed: {e}"),
     }
-    let lines = batcher
-        .drain(batch_size)
-        .into_iter()
-        .map(|pending| LogLine {
-            timestamp_ms: pending.timestamp_ms,
-            container: pending.container.clone(),
-            stream: pending.stream.clone(),
-            message: pending.message.clone(),
-        })
-        .collect::<Vec<_>>();
-    if let Err(e) = client.send_logs(lines).await {
-        tracing::warn!("logs send failed: {e}");
+    log_rx
+}
+
+/// Whether the hub refused a request in a way a retry cannot fix: an
+/// invalid batch, or a key that may not send it.
+#[must_use]
+pub fn is_permanent(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::InvalidArgument | tonic::Code::PermissionDenied
+    )
+}
+
+/// The wire form of one buffered Docker line.
+fn to_log_line(pending: &PendingLine) -> LogLine {
+    LogLine {
+        timestamp_ms: pending.timestamp_ms,
+        container: pending.container.clone(),
+        stream: pending.stream.clone(),
+        message: pending.message.clone(),
     }
+}
+
+/// Sends lines already taken from the buffer. Returns `false` when a
+/// transient failure put them back at the front; a batch the hub refuses
+/// for good is dropped and logged.
+async fn send_taken(
+    client: &HubClient,
+    batcher: &mut BoundedBatcher,
+    pending: Vec<PendingLine>,
+) -> bool {
+    let count = pending.len();
+    let lines: Vec<LogLine> = pending.iter().map(to_log_line).collect();
+    let delivered = match client.send_logs(lines).await {
+        Ok(()) => true,
+        Err(status) if is_permanent(&status) => {
+            tracing::error!(
+                lines = count,
+                error = %status,
+                "hub refused Docker log batch; dropped"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!("logs send failed: {e}");
+            batcher.requeue_front(pending);
+            false
+        }
+    };
     let dropped = batcher.take_dropped();
     if dropped > 0 {
         tracing::warn!(dropped, "agent dropped oldest log lines (hub unreachable)");
     }
+    delivered
 }
 
-/// Final flush with a deadline; leftover drops are counted and logged.
+/// Flushes up to `max_lines` buffered Docker lines, never more than
+/// [`wire::MAX_BATCH_BYTES`] of messages in one request.
+async fn flush(client: &HubClient, batcher: &mut BoundedBatcher, max_lines: usize) -> bool {
+    if batcher.is_empty() {
+        return true;
+    }
+    let pending = batcher.drain_within(max_lines.max(1), wire::MAX_BATCH_BYTES, |line| {
+        line.message.len()
+    });
+    send_taken(client, batcher, pending).await
+}
+
+/// Runs one flush and remembers a transient failure in `backoff_until`, so
+/// the size-triggered flushes pause for one flush interval after it.
+async fn flush_with_backoff(
+    client: &HubClient,
+    batcher: &mut BoundedBatcher,
+    max_lines: usize,
+    backoff: Duration,
+    backoff_until: &mut Option<Instant>,
+) {
+    if flush(client, batcher, max_lines).await {
+        *backoff_until = None;
+    } else {
+        *backoff_until = Some(Instant::now() + backoff);
+    }
+}
+
+/// Final flush with a deadline, in request-sized chunks; leftover drops
+/// are counted and logged.
 async fn shutdown(client: &HubClient, batcher: &mut BoundedBatcher, timeout_secs: u64) {
-    let deadline = Duration::from_secs(timeout_secs.max(1));
-    let flush_future = flush(client, batcher, usize::MAX);
-    if tokio::time::timeout(deadline, flush_future).await.is_err() {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    // `Some(why)` when lines are left behind.
+    let leftover = loop {
+        if batcher.is_empty() {
+            break None;
+        }
+        let pending =
+            batcher.drain_within(wire::MAX_LINES_PER_REQUEST, wire::MAX_BATCH_BYTES, |line| {
+                line.message.len()
+            });
+        let taken = pending.len();
+        match tokio::time::timeout_at(deadline, send_taken(client, batcher, pending)).await {
+            Ok(true) => {}
+            // A hub that just failed: retrying at once would only spend budget.
+            Ok(false) => break Some("the last send failed"),
+            Err(_) => {
+                tracing::warn!(
+                    lines = taken,
+                    "final flush deadline hit; lines in flight dropped"
+                );
+                break Some("the final flush deadline passed");
+            }
+        }
+    };
+    if let Some(why) = leftover {
         tracing::warn!(
             buffered = batcher.len(),
-            "final flush deadline hit; buffered lines dropped"
+            why,
+            "buffered Docker lines dropped at shutdown"
         );
     }
     let remaining = batcher.take_dropped();
@@ -422,6 +534,23 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn test_is_permanent_only_for_refusals_a_retry_cannot_fix() {
+        for code in [tonic::Code::InvalidArgument, tonic::Code::PermissionDenied] {
+            assert!(is_permanent(&tonic::Status::new(code, "refused")));
+        }
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::Unauthenticated,
+            tonic::Code::ResourceExhausted,
+            tonic::Code::Internal,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::Unknown,
+        ] {
+            assert!(!is_permanent(&tonic::Status::new(code, "later")));
+        }
+    }
 
     #[test]
     fn test_read_api_key_file_trims_whitespace() {

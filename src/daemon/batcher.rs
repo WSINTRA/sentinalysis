@@ -53,6 +53,31 @@ impl<T> BoundedBatcher<T> {
         self.buf.drain(..n).collect()
     }
 
+    /// Takes at most `max_items` items whose `size_of` adds up to at most
+    /// `max_bytes`; the first item is always taken.
+    pub fn drain_within(
+        &mut self,
+        max_items: usize,
+        max_bytes: usize,
+        size_of: impl Fn(&T) -> usize,
+    ) -> Vec<T> {
+        if max_items == 0 {
+            return Vec::new();
+        }
+        let mut bytes = 0;
+        let n = self
+            .buf
+            .iter()
+            .take(max_items)
+            .take_while(|item| {
+                bytes += size_of(item);
+                bytes <= max_bytes
+            })
+            .count()
+            .max(1);
+        self.drain(n)
+    }
+
     /// Puts a failed batch back at the front, ahead of newer items. Past
     /// capacity the oldest (front of the batch) are dropped and counted.
     pub fn requeue_front(&mut self, items: Vec<T>) {
@@ -157,6 +182,24 @@ mod tests {
         assert_eq!(batcher.take_dropped(), 2);
         assert_eq!(batcher.take_dropped(), 0); // reset after take
         assert_eq!(batcher.total_dropped(), 5);
+    }
+
+    #[test]
+    fn test_drain_within_respects_item_and_byte_bounds() {
+        let mut b: BoundedBatcher<u32> = BoundedBatcher::new(10);
+        for i in 1..=6 {
+            b.push(i);
+        }
+        let size = |n: &u32| *n as usize;
+
+        // Six items of 1..6 bytes: 1 + 2 + 3 + 4 = 10 fits, 15 does not.
+        assert_eq!(b.drain_within(6, 10, size), vec![1, 2, 3, 4]);
+        // The item bound wins when it is the tighter one.
+        assert_eq!(b.drain_within(1, 100, size), vec![5]);
+        // The first item is taken even when it alone is over the byte bound.
+        assert_eq!(b.drain_within(6, 1, size), vec![6]);
+        assert!(b.drain_within(6, 1, size).is_empty());
+        assert!(b.drain_within(0, 100, size).is_empty());
     }
 
     #[test]

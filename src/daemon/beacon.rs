@@ -308,9 +308,10 @@ impl TelemetrySink for HubClient {
 /// may not relay it is rejected, anything else is transient.
 fn send_error(status: &tonic::Status) -> SendError {
     let why = format!("{:?}: {}", status.code(), status.message());
-    match status.code() {
-        tonic::Code::InvalidArgument | tonic::Code::PermissionDenied => SendError::Rejected(why),
-        _ => SendError::Transient(why),
+    if super::is_permanent(status) {
+        SendError::Rejected(why)
+    } else {
+        SendError::Transient(why)
     }
 }
 
