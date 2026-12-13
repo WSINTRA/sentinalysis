@@ -3,7 +3,7 @@
 //! Reset on restart; nothing here is personal (agent ids are the operator's
 //! own names for their daemons).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
@@ -11,10 +11,37 @@ use serde::Serialize;
 
 use crate::hub::pb::EdgeStats;
 
-/// Shared, cheap-to-clone counters.
+/// Counters shared by the hub's tasks.
 #[derive(Clone, Default)]
 pub struct TelemetryStats {
     inner: Arc<Mutex<Snapshot>>,
+}
+
+/// Most distinct reasons kept per counter map.
+const MAX_REASONS: usize = 32;
+
+/// Adds an edge counter map to `map`. A daemon sends these keys, so only
+/// reasons shaped like the ones this software writes are counted, and at
+/// most [`MAX_REASONS`] of them: otherwise a daemon could grow the hub's
+/// memory at will. Anything else is ignored and logged.
+fn merge_reasons(map: &mut BTreeMap<String, u64>, incoming: &HashMap<String, u64>) {
+    for (reason, count) in incoming {
+        if !is_reason(reason) || (map.len() >= MAX_REASONS && !map.contains_key(reason)) {
+            tracing::debug!(reason, "ignored an unexpected edge counter reason");
+            continue;
+        }
+        *map.entry(reason.clone()).or_default() += count;
+    }
+}
+
+/// A reason as this software writes it: a short lowercase token
+/// (`rate`, `bad_json`, `hub_refused`, …).
+fn is_reason(reason: &str) -> bool {
+    !reason.is_empty()
+        && reason.len() <= 32
+        && reason
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 /// What `/api/v1/hub/status` shows.
@@ -88,16 +115,13 @@ impl TelemetryStats {
                 a.edge_beacons_accepted += e.beacons_accepted;
                 a.edge_events_accepted += e.events_accepted;
                 a.edge_buffer_dropped += e.buffer_dropped;
-                for (k, v) in &e.refused {
-                    *a.edge_refused.entry(k.clone()).or_default() += v;
-                }
-                for (k, v) in &e.dropped {
-                    *a.edge_dropped.entry(k.clone()).or_default() += v;
-                }
+                // The daemon chooses these keys: only the expected shapes
+                // are kept, and only so many of them.
+                merge_reasons(&mut a.edge_refused, &e.refused);
+                merge_reasons(&mut a.edge_dropped, &e.dropped);
             }
         });
     }
-
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
         self.with(|s| s.clone())
@@ -128,5 +152,30 @@ mod tests {
         assert_eq!((a.batches, a.edge_beacons_accepted), (2, 6));
         assert_eq!(a.edge_refused["origin"], 4);
         assert!(a.last_forward.is_some());
+    }
+
+    /// A daemon chooses the reason keys it reports. Only tokens shaped like
+    /// the real ones are counted, and the maps stay small.
+    #[test]
+    fn test_edge_reason_maps_ignore_unexpected_keys_and_stay_bounded() {
+        let stats = TelemetryStats::new();
+        let edge = EdgeStats {
+            refused: [
+                ("origin".to_string(), 3),
+                ("Mozilla/5.0 (compatible; Googlebot)".to_string(), 1),
+                ("Upper Case".to_string(), 1),
+                (String::new(), 1),
+            ]
+            .into(),
+            dropped: (0..100).map(|i| (format!("dropped{i}"), 1)).collect(),
+            ..EdgeStats::default()
+        };
+
+        stats.forwarded("vps1", Utc::now(), 0, 0, Some(&edge));
+
+        let a = &stats.snapshot().agents["vps1"];
+        assert_eq!(a.edge_refused.len(), 1);
+        assert_eq!(a.edge_refused["origin"], 3);
+        assert_eq!(a.edge_dropped.len(), 32);
     }
 }
