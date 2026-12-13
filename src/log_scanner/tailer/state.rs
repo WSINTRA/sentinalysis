@@ -225,9 +225,9 @@ mod tests {
     #[test]
     fn test_accepts_skips_excluded_file_names() {
         let mut cfg = LogWatchConfig::new(PathBuf::from("/var/log/nginx"), "*-access.log").unwrap();
-        cfg.exclude = super::super::compile_excludes(&["choreagry.com-*".to_string()]).unwrap();
-        assert!(cfg.accepts(Path::new("newglobalware.com-access.log")));
-        assert!(!cfg.accepts(Path::new("choreagry.com-access.log")));
+        cfg.exclude = super::super::compile_excludes(&["game.example.com-*".to_string()]).unwrap();
+        assert!(cfg.accepts(Path::new("shop.example.com-access.log")));
+        assert!(!cfg.accepts(Path::new("game.example.com-access.log")));
     }
 
     #[tokio::test]

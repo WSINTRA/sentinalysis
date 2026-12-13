@@ -1,7 +1,7 @@
 //! The hub's HTTP side: the telemetry read API and the dashboard.
 //!
 //! Bound to loopback by default; nginx terminates TLS for the public name
-//! (`sentinalysis.formasimplex.com`) and proxies here. Every route but
+//! (`sentinel.example.com`) and proxies here. Every route but
 //! `/api/v1/health` needs a `read:telemetry` key, given as `X-API-KEY`,
 //! `Authorization: Bearer`, or as the password of HTTP Basic (so a browser
 //! can open the dashboard). Authentication runs through its own
@@ -163,7 +163,7 @@ async fn apps(req: HttpRequest, state: web::Data<HttpState>) -> HttpResponse {
     }
 }
 
-/// `?app=choreagry&days=7`, or `?app=…&from=2026-12-01&to=2026-12-08`
+/// `?app=demo-game&days=7`, or `?app=…&from=2026-12-01&to=2026-12-08`
 /// (UTC dates, `to` inclusive).
 #[derive(Debug, Deserialize)]
 pub struct InsightsQuery {
@@ -307,7 +307,7 @@ mod tests {
 
     fn q(days: Option<i64>, from: Option<&str>, to: Option<&str>) -> InsightsQuery {
         InsightsQuery {
-            app: "choreagry".into(),
+            app: "demo-game".into(),
             days,
             from: from.map(|d| d.parse().unwrap()),
             to: to.map(|d| d.parse().unwrap()),

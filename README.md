@@ -53,8 +53,8 @@ Exactly one of `--hub` / `--daemon` is required (or the `hub-key` subcommand).
 means defaults).
 
 For a production install (Postgres, systemd units, certbot, keys, Docker log
-access, troubleshooting) see [DEPLOY.md](DEPLOY.md). The step-by-step order for the
-formasimplex hub and the Chore-A-Gry daemon is [RUNBOOK.md](RUNBOOK.md).
+access, troubleshooting) see [DEPLOY.md](DEPLOY.md). The step-by-step order for a
+hub and a daemon that relays app telemetry is [RUNBOOK.md](RUNBOOK.md).
 
 ## TLS
 
@@ -111,12 +111,14 @@ cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
 Four tailer tests are ignored on macOS (FSEvents timing). The Postgres tests in
-`tests/telemetry_pg.rs` run only with `SENTINEL_TEST_DATABASE_URL` set to a
-disposable database (they apply the migrations to it):
+`tests/telemetry_pg.rs`, `tests/retention_pg.rs` and `tests/keys_pg.rs` run only
+with `SENTINEL_TEST_DATABASE_URL` set to a disposable database (they apply the
+migrations to it):
 
 ```bash
 SENTINEL_TEST_DATABASE_URL=postgresql://localhost/sentinel_test cargo test
 ```
 
 CI (`.github/workflows/ci.yml`) runs the same fmt, clippy and test commands on
-every pull request and on pushes to `master` (the Postgres tests skip there).
+every pull request and on pushes to `master`, then `cargo audit` against the
+RustSec database (the Postgres tests skip there).

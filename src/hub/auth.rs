@@ -523,7 +523,7 @@ mod tests {
             permissions: HashSet::new(),
             agent_id: None,
             hostname: None,
-            telemetry_apps: vec!["choreagry".into()],
+            telemetry_apps: vec!["demo-game".into()],
         };
         assert_eq!(principal.bound_agent(), Err(Denied::NotAnAgent));
         assert_eq!(principal.bound_agent_id(), Err(Denied::NotAnAgent));
@@ -536,7 +536,7 @@ mod tests {
             Denied::NotAnAgent.to_string(),
             "this key is not bound to an agent; agent keys are required for ingestion"
         );
-        assert!(principal.may_relay("choreagry"));
+        assert!(principal.may_relay("demo-game"));
         assert!(!principal.may_relay("other"));
         assert!(!principal.may_relay(""));
         assert_eq!(principal.key_id(), "a1b2c3d4");

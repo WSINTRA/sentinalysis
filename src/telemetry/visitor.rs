@@ -113,8 +113,8 @@ mod tests {
     #[test]
     fn test_visitor_stable_within_a_day() {
         let mut salt = DaySalt::new(at(9, 1));
-        let a = salt.visitor(at(9, 1), IP, "chrome", "ios", "choreagry");
-        let b = salt.visitor(at(9, 23), IP, "chrome", "ios", "choreagry");
+        let a = salt.visitor(at(9, 1), IP, "chrome", "ios", "demo-game");
+        let b = salt.visitor(at(9, 23), IP, "chrome", "ios", "demo-game");
         assert_eq!(a, b);
         assert!(is_valid_visitor(&a), "{a}");
     }
@@ -122,8 +122,8 @@ mod tests {
     #[test]
     fn test_visitor_changes_at_utc_midnight() {
         let mut salt = DaySalt::new(at(9, 23));
-        let today = salt.visitor(at(9, 23), IP, "chrome", "ios", "choreagry");
-        let tomorrow = salt.visitor(at(10, 0), IP, "chrome", "ios", "choreagry");
+        let today = salt.visitor(at(9, 23), IP, "chrome", "ios", "demo-game");
+        let tomorrow = salt.visitor(at(10, 0), IP, "chrome", "ios", "demo-game");
         assert_ne!(today, tomorrow);
         assert_eq!(salt.day(), at(10, 0).date_naive());
     }
@@ -131,32 +131,32 @@ mod tests {
     #[test]
     fn test_visitor_differs_by_ip_family_and_app() {
         let mut salt = DaySalt::new(at(9, 1));
-        let base = salt.visitor(at(9, 1), IP, "chrome", "ios", "choreagry");
+        let base = salt.visitor(at(9, 1), IP, "chrome", "ios", "demo-game");
         let other_ip = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 8));
         assert_ne!(
             base,
-            salt.visitor(at(9, 1), other_ip, "chrome", "ios", "choreagry")
+            salt.visitor(at(9, 1), other_ip, "chrome", "ios", "demo-game")
         );
         assert_ne!(
             base,
-            salt.visitor(at(9, 1), IP, "safari", "ios", "choreagry")
+            salt.visitor(at(9, 1), IP, "safari", "ios", "demo-game")
         );
         assert_ne!(
             base,
-            salt.visitor(at(9, 1), IP, "chrome", "ios", "newglobalware")
+            salt.visitor(at(9, 1), IP, "chrome", "ios", "other-app")
         );
     }
 
     #[test]
     fn test_new_salt_after_restart_gives_new_hash_same_day() {
-        let a = DaySalt::new(at(9, 1)).visitor(at(9, 1), IP, "chrome", "ios", "choreagry");
-        let b = DaySalt::new(at(9, 1)).visitor(at(9, 1), IP, "chrome", "ios", "choreagry");
+        let a = DaySalt::new(at(9, 1)).visitor(at(9, 1), IP, "chrome", "ios", "demo-game");
+        let b = DaySalt::new(at(9, 1)).visitor(at(9, 1), IP, "chrome", "ios", "demo-game");
         assert_ne!(a, b);
     }
 
     #[test]
     fn test_visitor_never_contains_the_address() {
-        let v = DaySalt::new(at(9, 1)).visitor(at(9, 1), IP, "chrome", "ios", "choreagry");
+        let v = DaySalt::new(at(9, 1)).visitor(at(9, 1), IP, "chrome", "ios", "demo-game");
         assert!(is_valid_visitor(&v) && !v.contains('.'));
         assert!(!is_valid_visitor("203.0.113.7"));
         assert!(!is_valid_visitor("0123456789ABCDEF"));

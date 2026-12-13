@@ -21,8 +21,8 @@ in [`deploy/systemd/`](deploy/systemd).
 Build on Linux for the servers' architecture (a macOS build will not run on
 them). It needs Rust 1.85 or newer (edition 2024), `build-essential` and
 `pkg-config`, and protoc 3.15 or newer (`protobuf-compiler`; check
-`protoc --version`, or set `PROTOC` to a release binary). For the
-formasimplex/Chore-A-Gry setup, [RUNBOOK.md](RUNBOOK.md) is the whole order.
+`protoc --version`, or set `PROTOC` to a release binary). For the two-server
+setup with app telemetry, [RUNBOOK.md](RUNBOOK.md) is the whole order.
 
 ```bash
 cargo build --release
@@ -372,8 +372,8 @@ which restriction blocked it; relax that one line rather than removing them all.
 ## 7. App telemetry (web app beacons)
 
 Besides logs and metrics, a daemon can relay anonymous product telemetry from
-a web app on its server. The first app is the browser game Chore-A-Gry. The
-page posts small JSON beacons to its own site; nginx hands them to the
+a web app on its server. The first app is a browser game. The page posts
+small JSON beacons to its own site; nginx hands them to the
 daemon on loopback; the daemon checks them, turns the visitor's address
 into a same-day hash, drops the address and user agent, and forwards the
 events to the hub. The hub stores them in `telemetry_events` and serves a
@@ -381,28 +381,32 @@ read API and a dashboard. The page side is in
 [`docs/telemetry-client.md`](docs/telemetry-client.md).
 
 ```text
-browser ──POST https://choreagry.com/api/beacon──▶ nginx (172.238.218.13)
+browser ──POST https://game.example.com/api/beacon──▶ nginx (198.51.100.13)
         ──▶ daemon 127.0.0.1:9100  (origin, size, rate, bot flag, visitor hash; IP + UA dropped)
-        ──gRPC/TLS SendTelemetry──▶ hub sentinalysis.formasimplex.com:50051 (139.162.243.48)
-        ──▶ Postgres telemetry_events ──▶ https://sentinalysis.formasimplex.com/dashboard
+        ──gRPC/TLS SendTelemetry──▶ hub sentinel.example.com:50051 (203.0.113.10)
+        ──▶ Postgres telemetry_events ──▶ https://sentinel.example.com/dashboard
 ```
 
 The layout this section sets up:
 
 | Machine | Runs |
 |---|---|
-| formasimplex.com Linode, 139.162.243.48 | Postgres, `sentinel --hub` (gRPC with TLS on :50051, HTTP on 127.0.0.1:8080), nginx serving `sentinalysis.formasimplex.com` |
-| 172.238.218.13 | nginx for newglobalware.com and choreagry.com, one `sentinel --daemon` doing both jobs |
+| Hub server, 203.0.113.10 | Postgres, `sentinel --hub` (gRPC with TLS on :50051, HTTP on 127.0.0.1:8080), nginx serving `sentinel.example.com` |
+| App server, 198.51.100.13 | nginx for `shop.example.com` and `game.example.com`, one `sentinel --daemon` doing both jobs |
+
+Addresses and names in this section are placeholders; the real ones are kept
+outside the repository (see `deploy/private-notes.md.example`).
 
 ### 7.1 Privacy rules this setup keeps
 
-- **The daemon never reads Chore-A-Gry's nginx logs.** `log_watching.exclude_files`
-  skips `choreagry.com-*` files whatever the directory pattern says, and
-  `exclude_vhosts` drops any line whose `$host` is choreagry.com in a shared
-  log. (choreagry.com has access logs off today; the exclusion keeps it that
-  way if someone turns them on.) The example config has both.
-- **The two data sets never mix.** newglobalware's access-log lines (with
-  client IPs) go to `log_entries` through the log pipeline. Beacons go to
+- **The daemon never reads the game's nginx logs.** `log_watching.exclude_files`
+  skips `game.example.com-*` files whatever the directory pattern says, and
+  `exclude_vhosts` drops any line whose `$host` is `game.example.com` in a
+  shared log. (The game's site is meant to keep its access log off; the
+  exclusion keeps it that way if someone turns it on.) The example config has
+  both.
+- **The two data sets never mix.** `shop.example.com`'s access-log lines
+  (with client IPs) go to `log_entries` through the log pipeline. Beacons go to
   `telemetry_events` through the beacon route. Different code paths,
   different tables, no join. The visitor-hash salt lives only in the beacon
   route; the log pipeline never sees it, and no log IP is ever hashed.
@@ -419,23 +423,23 @@ The layout this section sets up:
 
 ### 7.2 Hub: DNS, TLS, HTTP
 
-**DNS.** Add an A record `sentinalysis.formasimplex.com → 139.162.243.48`
+**DNS.** Add an A record `sentinel.example.com → 203.0.113.10`
 (there is none yet). Everything below needs it.
 
-**Certificate.** nginx on the Linode already owns port 80, so issue with the
-nginx plugin rather than `--standalone`:
+**Certificate.** nginx on the hub server already owns port 80, so issue with
+the nginx plugin rather than `--standalone`:
 
 ```bash
-sudo certbot certonly --nginx -d sentinalysis.formasimplex.com
+sudo certbot certonly --nginx -d sentinel.example.com
 ```
 
-**gRPC over the internet with TLS.** The daemon on 172.238.218.13 reaches the
+**gRPC over the internet with TLS.** The daemon on 198.51.100.13 reaches the
 hub over the public internet, so gRPC must be TLS (the hub refuses a public
 plaintext bind, and the daemon refuses to send its key in plaintext). Two
 ways; pick one.
 
 *Option A (recommended): the hub serves TLS itself.* Use the deploy hook from
-section 2.4 with `D=/etc/letsencrypt/live/sentinalysis.formasimplex.com`, then:
+section 2.4 with `D=/etc/letsencrypt/live/sentinel.example.com`, then:
 
 ```yaml
 hub:
@@ -450,7 +454,7 @@ hub:
 Open the port to the daemon's server only:
 
 ```bash
-sudo ufw allow from 172.238.218.13 to any port 50051 proto tcp
+sudo ufw allow from 198.51.100.13 to any port 50051 proto tcp
 ```
 
 The hub sees each daemon's own address, so each gets its own request budget.
@@ -463,10 +467,10 @@ same certificate:
 server {
     listen 50051 ssl;
     http2 on;
-    server_name sentinalysis.formasimplex.com;
-    ssl_certificate     /etc/letsencrypt/live/sentinalysis.formasimplex.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/sentinalysis.formasimplex.com/privkey.pem;
-    allow 172.238.218.13;
+    server_name sentinel.example.com;
+    ssl_certificate     /etc/letsencrypt/live/sentinel.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/sentinel.example.com/privkey.pem;
+    allow 198.51.100.13;
     deny all;
     location / {
         grpc_pass grpc://127.0.0.1:50052;
@@ -498,16 +502,16 @@ hub:
     enabled: true
     host: 127.0.0.1
     port: 8080
-    public_url: https://sentinalysis.formasimplex.com
+    public_url: https://sentinel.example.com
 ```
 
 ```nginx
 server {
     listen 443 ssl;
     http2 on;
-    server_name sentinalysis.formasimplex.com;
-    ssl_certificate     /etc/letsencrypt/live/sentinalysis.formasimplex.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/sentinalysis.formasimplex.com/privkey.pem;
+    server_name sentinel.example.com;
+    ssl_certificate     /etc/letsencrypt/live/sentinel.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/sentinel.example.com/privkey.pem;
     access_log off;                      # dashboard users are not monitored traffic
     location / {
         proxy_pass http://127.0.0.1:8080;
@@ -517,12 +521,14 @@ server {
 }
 server {
     listen 80;
-    server_name sentinalysis.formasimplex.com;
+    server_name sentinel.example.com;
     return 301 https://$host$request_uri;
 }
 ```
 
-Restart the hub and look for `hub HTTP listening http=127.0.0.1:8080`.
+Restart the hub and look for `hub HTTP listening http=127.0.0.1:8080`. The hub
+sets its own security headers on every response (content security policy,
+HSTS, no framing, no caching), so nginx does not need to add them.
 
 ### 7.3 Keys
 
@@ -530,11 +536,11 @@ The daemon key must be allowed each app it relays. The app name in a beacon
 is data, not identity: the hub stores events only for apps on the key row,
 and drops and counts the rest (`app_not_allowed` on the status panel).
 
-New daemon key for 172.238.218.13:
+New daemon key for 198.51.100.13:
 
 ```bash
 sudo -u sentinel bash -c 'set -a; . /etc/sentinel/hub.env; \
-  sentinel hub-key create newglobalware-vps --hostname 172.238.218.13 --telemetry-app choreagry'
+  sentinel hub-key create web-01 --hostname 198.51.100.13 --telemetry-app demo-game'
 ```
 
 If the server already has a key, grant it instead (existing keys lack
@@ -542,11 +548,11 @@ If the server already has a key, grant it instead (existing keys lack
 
 ```bash
 sudo -u sentinel bash -c 'set -a; . /etc/sentinel/hub.env; \
-  sentinel hub-key allow-telemetry <key_id> choreagry'
+  sentinel hub-key allow-telemetry <key_id> demo-game'
 ```
 
 `allow-telemetry` replaces the list, so name every app (for example
-`choreagry newglobalware` later). It takes effect within 60 seconds.
+`demo-game shop` later). It takes effect within 60 seconds.
 
 A reader key for the dashboard and API (it can read telemetry and nothing
 else, and ingest nothing):
@@ -555,29 +561,29 @@ else, and ingest nothing):
 sudo -u sentinel bash -c 'set -a; . /etc/sentinel/hub.env; sentinel hub-key create-reader dashboard'
 ```
 
-### 7.4 The game server (172.238.218.13)
+### 7.4 The game server (198.51.100.13)
 
-**nginx.** One nginx serves both sites. newglobalware keeps its access logs
-in `sentinel_combined` format for the daemon; choreagry.com gets the beacon
-location and no access log:
+**nginx.** One nginx serves both sites. `shop.example.com` keeps its access
+logs in `sentinel_combined` format for the daemon; `game.example.com` gets
+the beacon location and no access log:
 
 ```nginx
 server {
-    server_name newglobalware.com www.newglobalware.com;
-    access_log /var/log/nginx/newglobalware.com-access.log sentinel_combined;
-    error_log  /var/log/nginx/newglobalware.com-error.log;
+    server_name shop.example.com www.shop.example.com;
+    access_log /var/log/nginx/shop.example.com-access.log sentinel_combined;
+    error_log  /var/log/nginx/shop.example.com-error.log;
     # ... the site as today
 }
 
 server {
-    server_name choreagry.com www.choreagry.com;
+    server_name game.example.com www.game.example.com;
     access_log off;                       # the game is measured by its beacons only
     # ... the game as today
 
     location = /api/beacon {
         limit_except POST { deny all; }
         client_max_body_size 8k;
-        proxy_pass http://127.0.0.1:9100/v1/telemetry/choreagry;
+        proxy_pass http://127.0.0.1:9100/v1/telemetry/demo-game;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header X-Real-IP $remote_addr;   # overwrites anything the client sent
@@ -602,22 +608,22 @@ log_watching:
       pattern: "*-access.log"
   files:
     - /var/log/auth.log
-  exclude_files: ["choreagry.com-*", "www.choreagry.com-*"]
-  exclude_vhosts: [choreagry.com, www.choreagry.com]
+  exclude_files: ["game.example.com-*", "www.game.example.com-*"]
+  exclude_vhosts: [game.example.com, www.game.example.com]
 
 daemon:
   enabled: true
-  hub_addr: https://sentinalysis.formasimplex.com:50051
-  logs_enabled: true             # newglobalware: host metrics, nginx + auth logs, threats
+  hub_addr: https://sentinel.example.com:50051
+  logs_enabled: true             # shop.example.com: host metrics, nginx + auth logs, threats
   metrics_interval_secs: 30
   log_flush_interval_secs: 5
-  containers: []                 # list newglobalware's Docker containers if wanted
-  telemetry:                     # choreagry: the beacon route
+  containers: []                 # list the app server's Docker containers if wanted
+  telemetry:                     # game.example.com: the beacon route
     enabled: true
     listen: 127.0.0.1:9100
     apps:
-      - name: choreagry
-        origins: ["https://choreagry.com", "https://www.choreagry.com"]
+      - name: demo-game
+        origins: ["https://game.example.com", "https://www.game.example.com"]
     flush_interval_secs: 30
 ```
 
@@ -642,8 +648,8 @@ everything else the same.
 From anywhere, a beacon through the real path (expect `204`):
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' -X POST https://choreagry.com/api/beacon \
-  -H 'Origin: https://choreagry.com' -H 'Content-Type: text/plain' \
+curl -s -o /dev/null -w '%{http_code}\n' -X POST https://game.example.com/api/beacon \
+  -H 'Origin: https://game.example.com' -H 'Content-Type: text/plain' \
   -A 'Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101 Firefox/140.0' \
   --data '{"v":1,"sid":"deploycheck01","seq":0,"ver":"check","t":10,"evs":[{"k":"start","t":5}]}'
 ```
@@ -653,10 +659,10 @@ Within 30 seconds the event is on the hub:
 
 ```bash
 curl -s -u "me:snt_<reader key>" \
-  'https://sentinalysis.formasimplex.com/api/v1/telemetry/insights?app=choreagry&days=1' | head -c 300
+  'https://sentinel.example.com/api/v1/telemetry/insights?app=demo-game&days=1' | head -c 300
 ```
 
-Then open `https://sentinalysis.formasimplex.com/dashboard`. The browser asks
+Then open `https://sentinel.example.com/dashboard`. The browser asks
 for a password: any user name, with the reader key as the password. The
 "Hub and daemons" panel shows each daemon's last forward and its edge
 counters (beacons accepted, refused by reason, events dropped).
@@ -668,7 +674,7 @@ Basic password):
 |---|---|
 | `GET /api/v1/health` | `{"status":"ok"}`, no key needed |
 | `GET /api/v1/telemetry/apps` | apps with data |
-| `GET /api/v1/telemetry/insights?app=choreagry&days=7` | the whole insights document; or `from=2026-12-01&to=2026-12-07` (UTC dates, inclusive), up to 366 days |
+| `GET /api/v1/telemetry/insights?app=demo-game&days=7` | the whole insights document; or `from=2026-12-01&to=2026-12-07` (UTC dates, inclusive), up to 366 days |
 | `GET /api/v1/hub/status` | ingest counters since the hub started, per daemon |
 
 Insights exclude bot-flagged events, except the `bot_sessions` count.

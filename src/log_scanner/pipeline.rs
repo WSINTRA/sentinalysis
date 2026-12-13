@@ -338,18 +338,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_excluded_vhost_lines_are_dropped() {
-        let p = pipeline().with_excluded_vhosts(&["ChoreAGry.com".to_string()]);
-        let line = "203.0.113.5 - - [01/Jan/2025:00:00:00 +0000] \"GET / HTTP/1.1\" 200 15 \"-\" \"Mozilla/5.0\" \"choreagry.com\" 0.1";
+        let p = pipeline().with_excluded_vhosts(&["GAME.example.com".to_string()]);
+        let line = concat!(
+            r#"203.0.113.5 - - [01/Jan/2025:00:00:00 +0000] "GET / HTTP/1.1" 200 15 "-" "#,
+            r#""Mozilla/5.0" "game.example.com" 0.1"#
+        );
         // By file name ...
-        let by_file = tail_line("choreagry.com-access.log", line);
+        let by_file = tail_line("game.example.com-access.log", line);
         assert!(p.process_line(&by_file).await.unwrap().is_none());
         // ... and by the $host field in a shared log.
         let by_host = tail_line("access.log", line);
         assert!(p.process_line(&by_host).await.unwrap().is_none());
         // Other vhosts are untouched.
         let other = tail_line(
-            "newglobalware.com-access.log",
-            &line.replace("\"choreagry.com\"", "\"newglobalware.com\""),
+            "shop.example.com-access.log",
+            &line.replace("\"game.example.com\"", "\"shop.example.com\""),
         );
         assert!(p.process_line(&other).await.unwrap().is_some());
     }

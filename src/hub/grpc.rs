@@ -653,7 +653,7 @@ mod tests {
 
     fn telemetry_event() -> TelemetryEvent {
         TelemetryEvent {
-            app: "choreagry".into(),
+            app: "demo-game".into(),
             session: "q7Z2mX0bYk4uTn1a".into(),
             seq: Some(3),
             idx: 1,

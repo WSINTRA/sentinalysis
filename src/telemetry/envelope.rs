@@ -7,7 +7,7 @@
 //! ```
 //!
 //! - `v` must be 1. `sid` is random per page load (8–64 of `[A-Za-z0-9_-]`;
-//!   Chore-A-Gry sends 16 base62), never stored by the page. `seq` counts the
+//!   the first client sends 16 base62), never stored by the page. `seq` counts the
 //!   session's batches from 0; with an event's position it makes a retried
 //!   beacon a duplicate the hub ignores.
 //! - `t` (batch) and `t` (event) are the page's milliseconds since load
@@ -448,7 +448,7 @@ mod tests {
 
     fn run(body: &Value) -> Result<Validated, Refused> {
         let ctx = EdgeContext {
-            app: "choreagry",
+            app: "demo-game",
             received_ms: RECEIVED,
             visitor: Some("0123456789abcdef"),
             browser: "chrome",

@@ -242,7 +242,7 @@ async fn test_read_api_with_reader_key() {
             .peer_addr("198.51.100.7:4000".parse().unwrap())
             .to_request()
     };
-    let uri = "/api/v1/telemetry/insights?app=choreagry&days=7";
+    let uri = "/api/v1/telemetry/insights?app=demo-game&days=7";
     assert_eq!(
         test::call_service(&svc, get(uri, &reader)).await.status(),
         StatusCode::OK
@@ -268,7 +268,7 @@ async fn test_read_api_with_reader_key() {
     let resp = test::call_service(&svc, page).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(resp.headers().get("content-security-policy").is_some());
-    let bad = get("/api/v1/telemetry/insights?app=choreagry&days=999", &reader);
+    let bad = get("/api/v1/telemetry/insights?app=demo-game&days=999", &reader);
     assert_eq!(
         test::call_service(&svc, bad).await.status(),
         StatusCode::BAD_REQUEST

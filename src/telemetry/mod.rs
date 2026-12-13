@@ -1,4 +1,4 @@
-//! App telemetry: anonymous beacons from web apps (Chore-A-Gry first).
+//! App telemetry: anonymous beacons from web apps (a browser game first).
 //!
 //! The path, end to end:
 //!

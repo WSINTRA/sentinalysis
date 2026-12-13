@@ -1,3 +1,5 @@
 /target/
 .env
 .env.*
+# Real addresses and hostnames behind the docs' placeholders.
+/deploy/private-notes.md

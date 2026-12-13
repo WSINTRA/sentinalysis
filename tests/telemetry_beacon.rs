@@ -14,7 +14,7 @@ use sentinel::daemon::beacon::{
 };
 use sentinel::hub::pb::{TelemetryEvent, TelemetryRequest};
 
-const ORIGIN: &str = "https://choreagry.com";
+const ORIGIN: &str = "https://game.example.com";
 const SAFARI: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1";
 const IP: &str = "203.0.113.77";
 
@@ -22,7 +22,7 @@ fn config() -> BeaconConfig {
     BeaconConfig {
         enabled: true,
         apps: vec![BeaconAppConfig {
-            name: "choreagry".into(),
+            name: "demo-game".into(),
             origins: vec![ORIGIN.into()],
         }],
         rate_per_minute: 5,
@@ -43,7 +43,7 @@ fn start() -> Value {
 
 fn post(body: &Value) -> test::TestRequest {
     test::TestRequest::post()
-        .uri("/v1/telemetry/choreagry")
+        .uri("/v1/telemetry/demo-game")
         .insert_header(("origin", ORIGIN))
         .insert_header(("user-agent", SAFARI))
         .insert_header(("x-real-ip", IP))
@@ -68,7 +68,7 @@ async fn test_valid_beacon_buffers_events_without_address_or_user_agent() {
     let events = state.drain(100);
     assert_eq!(events.len(), 2);
     let e = &events[0];
-    assert_eq!((e.app.as_str(), e.name.as_str()), ("choreagry", "start"));
+    assert_eq!((e.app.as_str(), e.name.as_str()), ("demo-game", "start"));
     assert_eq!(
         (e.browser.as_str(), e.os.as_str(), e.bot),
         ("safari", "ios", false)
@@ -123,7 +123,7 @@ async fn test_refusals_by_reason() {
         ),
         (
             test::TestRequest::post()
-                .uri("/v1/telemetry/choreagry")
+                .uri("/v1/telemetry/demo-game")
                 .insert_header(("x-real-ip", "198.51.100.1"))
                 .set_payload(start().to_string()),
             StatusCode::FORBIDDEN,
@@ -322,18 +322,23 @@ async fn test_beacon_config_refuses_public_listen() {
     c.listen = "0.0.0.0:9100".into();
     assert!(c.validate().is_err());
     c.listen = "127.0.0.1:9100".into();
-    c.apps[0].origins = vec!["choreagry.com".into()];
+    c.apps[0].origins = vec!["game.example.com".into()];
     assert!(c.validate().is_err());
     c.apps.clear();
     assert!(c.validate().is_err());
 }
 
 #[actix_web::test]
-async fn test_example_config_excludes_choreagry_logs_and_validates() {
+async fn test_example_config_excludes_demo_game_logs_and_validates() {
     let config = sentinel::config::Config::load("config.example.yaml").unwrap();
     let watch = &config.log_watching;
-    assert!(watch.exclude_files.iter().any(|p| p == "choreagry.com-*"));
-    assert!(watch.exclude_vhosts.iter().any(|v| v == "choreagry.com"));
+    assert!(
+        watch
+            .exclude_files
+            .iter()
+            .any(|p| p == "game.example.com-*")
+    );
+    assert!(watch.exclude_vhosts.iter().any(|v| v == "game.example.com"));
     let mut beacon = config.daemon.telemetry.clone();
     assert!(!beacon.enabled, "off unless asked for");
     beacon.enabled = true;

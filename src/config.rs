@@ -29,7 +29,7 @@ pub struct LogWatchingConfig {
     pub directories: Vec<LogDirectoryConfig>,
     pub files: Vec<PathBuf>,
     /// File-name globs never tailed, even when a directory pattern or the
-    /// `files` list would match (e.g. `choreagry.com-*` on a shared host:
+    /// `files` list would match (e.g. `game.example.com-*` on a shared host:
     /// another site's visitors are not this daemon's business).
     #[serde(default)]
     pub exclude_files: Vec<String>,
@@ -337,7 +337,7 @@ pub struct BeaconConfig {
 pub struct BeaconAppConfig {
     /// The app name sent to the hub (must be on the daemon key's allowlist).
     pub name: String,
-    /// Exact `Origin` values accepted, e.g. `https://choreagry.com`.
+    /// Exact `Origin` values accepted, e.g. `https://game.example.com`.
     pub origins: Vec<String>,
 }
 
@@ -583,12 +583,19 @@ noise_filter:
     /// Exclusions parse and default to empty.
     #[test]
     fn test_log_watching_exclusions_parse() {
-        let yaml = "log_watching:\n  directories: []\n  files: []\n  exclude_files: [\"choreagry.com-*\"]\n  exclude_vhosts: [choreagry.com]\n";
+        let yaml = concat!(
+            "log_watching:\n  directories: []\n  files: []\n",
+            "  exclude_files: [\"game.example.com-*\"]\n",
+            "  exclude_vhosts: [game.example.com]\n"
+        );
         let mut file = NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut file, yaml.as_bytes()).unwrap();
         let config = Config::load(file.path().to_str().unwrap()).unwrap();
-        assert_eq!(config.log_watching.exclude_files, vec!["choreagry.com-*"]);
-        assert_eq!(config.log_watching.exclude_vhosts, vec!["choreagry.com"]);
+        assert_eq!(
+            config.log_watching.exclude_files,
+            vec!["game.example.com-*"]
+        );
+        assert_eq!(config.log_watching.exclude_vhosts, vec!["game.example.com"]);
         assert!(LogWatchingConfig::default().exclude_files.is_empty());
     }
 

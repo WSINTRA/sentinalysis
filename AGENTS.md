@@ -25,9 +25,10 @@ cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
 cargo build --release
 ```
 
-All three must pass before every commit; CI runs the same. The Postgres
-tests in `tests/telemetry_pg.rs` run only with `SENTINEL_TEST_DATABASE_URL`
-set to a disposable database. Four tailer tests are ignored on macOS.
+All three must pass before every commit; CI runs the same plus `cargo audit`.
+The Postgres tests (`tests/telemetry_pg.rs`, `tests/retention_pg.rs`,
+`tests/keys_pg.rs`) run only with `SENTINEL_TEST_DATABASE_URL` set to a
+disposable database. Four tailer tests are ignored on macOS.
 
 ## Layout
 

@@ -12,7 +12,7 @@ hub:
     enabled: false
     host: 127.0.0.1
     port: 8080
-    public_url: https://sentinalysis.formasimplex.com
+    public_url: https://sentinel.example.com
   # Serve TLS (PEM files, e.g. from certbot). Restart the hub after renewal.
   tls:
     enabled: false
@@ -37,8 +37,8 @@ daemon:
     enabled: false
     listen: 127.0.0.1:9100     # loopback (or Tailscale) only; never public
     apps:
-      - name: choreagry
-        origins: ["https://choreagry.com", "https://www.choreagry.com"]
+      - name: demo-game
+        origins: ["https://game.example.com", "https://www.game.example.com"]
     max_body_bytes: 8192
     rate_per_minute: 30        # beacons per visitor address (kept in memory only)
     trust_x_real_ip: true      # nginx sets X-Real-IP
@@ -53,7 +53,7 @@ log_watching:
   files:
     - /var/log/auth.log
   # Never read these, even when a pattern above matches: another site's
-  # visitors are not this daemon's business. Chore-A-Gry shares a server
-  # with newglobalware and is measured only by its anonymous beacons.
-  exclude_files: ["choreagry.com-*", "www.choreagry.com-*"]
-  exclude_vhosts: [choreagry.com, www.choreagry.com]
+  # visitors are not this daemon's business. game.example.com is measured
+  # only by its anonymous beacons and shares a server with shop.example.com.
+  exclude_files: ["game.example.com-*", "www.game.example.com-*"]
+  exclude_vhosts: [game.example.com, www.game.example.com]

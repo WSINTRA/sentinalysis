@@ -41,7 +41,7 @@ pub enum HubKeyAction {
     AllowTelemetry {
         /// The 8-hex key id (the segment after `snt_`).
         key_id: String,
-        /// App names, e.g. `choreagry`.
+        /// App names, e.g. `demo-game`.
         #[arg(required = true)]
         apps: Vec<String>,
     },

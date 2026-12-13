@@ -7,7 +7,7 @@ use sentinel::hub::pb::{EdgeStats, TelemetryEvent, TelemetryRequest};
 fn request() -> TelemetryRequest {
     TelemetryRequest {
         events: vec![TelemetryEvent {
-            app: "choreagry".into(),
+            app: "demo-game".into(),
             session: "q7Z2mX0bYk4uTn1a".into(),
             seq: Some(0),
             idx: 3,

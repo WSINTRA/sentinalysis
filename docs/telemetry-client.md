@@ -1,7 +1,7 @@
 # App telemetry: the client side
 
-How a web page sends anonymous telemetry to Sentinel. The first client is the
-browser game Chore-A-Gry (its plan is `docs/TELEMETRY_PLAN.md` in the game's
+How a web page sends anonymous telemetry to Sentinel. The first client is a
+browser game (its plan is `docs/TELEMETRY_PLAN.md` in the game's
 repository). The server side is in [`DEPLOY.md`](../DEPLOY.md) section 7.
 
 The page posts to **its own site** (`/api/beacon`). nginx on that server
@@ -31,7 +31,7 @@ One JSON body per request, any content type (`sendBeacon` may send
 | Field | Rule |
 |---|---|
 | `v` | `1`. Any other version refuses the batch (`400 unsupported_version`). |
-| `sid` | Random per page load, 8 to 64 of `[A-Za-z0-9_-]` (Chore-A-Gry: 16 base62). Keep it in memory only. |
+| `sid` | Random per page load, 8 to 64 of `[A-Za-z0-9_-]` (the first client sends 16 base62). Keep it in memory only. |
 | `seq` | The session's batch number, from 0. With an event's position in `evs` it makes a retried batch a duplicate, stored once. Optional, but then there is no dedupe. |
 | `ver` | The build, up to 40 characters. Empty becomes `unknown`. |
 | `t` | `performance.now()` when the batch is sent, in whole ms. |
@@ -89,8 +89,8 @@ from the user agent, or when any event carries `"wd": true` (send
 
 ## Opting out
 
-The page decides, and sends nothing when the player opts out. Chore-A-Gry's
-plan turns telemetry off for any of these: the config setting is empty,
+The page decides, and sends nothing when the player opts out. The first
+client's plan turns telemetry off for any of these: the config setting is empty,
 `?stats=0`, its "Share anonymous stats" switch is off, `navigator.globalPrivacyControl`
 or `navigator.doNotTrack === '1'`, and harness runs. Dropping the queue at the
 moment of opting out is enough: the server keeps nothing about a session but
@@ -107,7 +107,7 @@ const URL = '/api/beacon'
 const off = (() => {
   try {
     return new URLSearchParams(location.search).get('stats') === '0'
-      || localStorage.getItem('chore-a-gry-stats') === 'off'
+      || localStorage.getItem('demo-game-stats') === 'off'
       || navigator.globalPrivacyControl === true || navigator.doNotTrack === '1'
   } catch { return true }
 })()

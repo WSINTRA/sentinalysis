@@ -1,0 +1,23 @@
+# Private deployment notes
+
+Copy this file to `deploy/private-notes.md` (which is listed in
+`.gitignore`, so it is never committed) and fill in the real values.
+`DEPLOY.md`, `RUNBOOK.md` and `config.example.yaml` use placeholders wherever
+a real address, hostname or site name would otherwise be published; look the
+real value up here when you follow them.
+
+| Placeholder in the docs | Real value |
+|---|---|
+| `sentinel.example.com` (hub hostname, dashboard) | |
+| `203.0.113.10` (hub server) | |
+| `198.51.100.13` (server that runs a daemon) | |
+| `shop.example.com` (site whose access logs are watched) | |
+| `game.example.com` (site that sends beacons) | |
+| `demo-game` (telemetry app name) | |
+| `web-01` (daemon agent name used in key commands) | |
+
+The firewall rule that opens gRPC to one daemon only:
+
+```bash
+sudo ufw allow from <daemon address> to any port 50051 proto tcp
+```

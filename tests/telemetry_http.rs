@@ -43,7 +43,7 @@ async fn test_every_read_route_needs_a_key() {
         "/dashboard",
         "/dashboard.js",
         "/api/v1/telemetry/apps",
-        "/api/v1/telemetry/insights?app=choreagry&days=7",
+        "/api/v1/telemetry/insights?app=demo-game&days=7",
         "/api/v1/hub/status",
     ] {
         let resp = test::call_service(&app, test::TestRequest::get().uri(uri).to_request()).await;
@@ -114,7 +114,7 @@ async fn test_hub_http_refuses_public_bind() {
     assert!(http.validate_bind_security().is_ok());
     http.host = "0.0.0.0".into();
     assert!(http.validate_bind_security().is_err());
-    http.host = "139.162.243.48".into();
+    http.host = "203.0.113.10".into();
     assert!(http.validate_bind_security().is_err());
     http.host = "100.101.102.103".into();
     assert!(http.validate_bind_security().is_ok());

@@ -1,13 +1,16 @@
-# Runbook: the formasimplex hub and the Chore-A-Gry daemon
+# Runbook: the hub and a daemon that relays app telemetry
 
 The order to build and deploy Sentinel v2 for this setup, start to finish.
 Each step is short here; the details and the reasons are in
 [DEPLOY.md](DEPLOY.md), which this points into.
 
+Addresses, hostnames and site names below are placeholders. The real values
+are kept outside the repository (see `deploy/private-notes.md.example`).
+
 | Machine | Role |
 |---|---|
-| formasimplex.com Linode, 139.162.243.48 | **hub**: Postgres, `sentinel --hub`, nginx for `sentinalysis.formasimplex.com` |
-| newglobalware.com / choreagry.com server, 172.238.218.13 | **daemon**: one `sentinel --daemon`, watching newglobalware's logs and relaying Chore-A-Gry's beacons |
+| Hub server, 203.0.113.10 | **hub**: Postgres, `sentinel --hub`, nginx for `sentinel.example.com` |
+| App server, 198.51.100.13 | **daemon**: one `sentinel --daemon`, watching `shop.example.com`'s logs and relaying `game.example.com`'s beacons |
 
 Nothing is collected from players until the last step (stage 6) flips the
 game's `STATS` switch. Stages 1 to 5 can be done and checked with the game
@@ -15,8 +18,8 @@ still sending nothing.
 
 ## Stage 0. Before you start
 
-- [ ] DNS: an A record `sentinalysis.formasimplex.com → 139.162.243.48`.
-  Check: `dig +short sentinalysis.formasimplex.com`.
+- [ ] DNS: an A record `sentinel.example.com → 203.0.113.10`.
+  Check: `dig +short sentinel.example.com`.
 - [ ] Both servers: `uname -m` gives the same architecture (probably
   `x86_64`). If they do, one binary serves both.
 - [ ] A password for the `sentinel` Postgres role, kept somewhere safe.
@@ -24,9 +27,9 @@ still sending nothing.
 ## Stage 1. Build (on a Linux machine)
 
 The binary has to be built for the servers' OS and architecture. A build on
-the Mac Studio is a macOS binary and will not run on the Linodes. Build on
-the hub server (or any Linux box with the same architecture) and copy the
-result to the game server.
+a Mac is a macOS binary and will not run on the Linux servers. Build on
+the hub server (or any Linux machine with the same architecture) and copy
+the result to the app server.
 
 Needs:
 
@@ -57,8 +60,8 @@ Install it on this machine, and copy it to the game server:
 
 ```bash
 sudo install -m 0755 target/release/sentinel /usr/local/bin/sentinel
-scp target/release/sentinel <you>@172.238.218.13:/tmp/sentinel
-# then on 172.238.218.13:
+scp target/release/sentinel <you>@198.51.100.13:/tmp/sentinel
+# then on 198.51.100.13:
 sudo install -m 0755 /tmp/sentinel /usr/local/bin/sentinel
 ```
 
@@ -73,15 +76,15 @@ sudo install -d -m 0750 -o root -g sentinel /etc/sentinel
 Copy the repo's `deploy/` folder to the game server as well, for the systemd
 unit.
 
-## Stage 2. Hub (139.162.243.48)
+## Stage 2. Hub (203.0.113.10)
 
 1. **Postgres**: create the role and database ([§2.1](DEPLOY.md#21-postgres)).
 2. **Environment**: `/etc/sentinel/hub.env` from `deploy/hub.env.example`
    with the real `DATABASE_URL` ([§2.2](DEPLOY.md#22-environment-and-config)).
-3. **Certificate**: nginx already owns port 80 on this Linode, so use
-   `sudo certbot certonly --nginx -d sentinalysis.formasimplex.com`, then
+3. **Certificate**: nginx already owns port 80 on this server, so use
+   `sudo certbot certonly --nginx -d sentinel.example.com`, then
    the deploy hook from [§2.4](DEPLOY.md#24-tls-certificate) with
-   `D=/etc/letsencrypt/live/sentinalysis.formasimplex.com`. Run the hook once
+   `D=/etc/letsencrypt/live/sentinel.example.com`. Run the hook once
    by hand to put the files in place.
 4. **Config** `/etc/sentinel/hub.yaml`. This is option A of
    [§7.2](DEPLOY.md#72-hub-dns-tls-http), the hub serving TLS itself:
@@ -102,11 +105,11 @@ unit.
        enabled: true
        host: 127.0.0.1
        port: 8080
-       public_url: https://sentinalysis.formasimplex.com
+       public_url: https://sentinel.example.com
    ```
 
 5. **Firewall**: open gRPC to the game server only:
-   `sudo ufw allow from 172.238.218.13 to any port 50051 proto tcp`.
+   `sudo ufw allow from 198.51.100.13 to any port 50051 proto tcp`.
 6. **nginx** for the dashboard: the two `server` blocks in
    [§7.2](DEPLOY.md#72-hub-dns-tls-http) ("HTTP (read API and dashboard)").
    Then `sudo nginx -t && sudo systemctl reload nginx`.
@@ -126,16 +129,16 @@ unit.
 
    ```bash
    H='set -a; . /etc/sentinel/hub.env;'
-   sudo -u sentinel bash -c "$H sentinel hub-key create newglobalware-vps --hostname 172.238.218.13 --telemetry-app choreagry"
+   sudo -u sentinel bash -c "$H sentinel hub-key create web-01 --hostname 198.51.100.13 --telemetry-app demo-game"
    sudo -u sentinel bash -c "$H sentinel hub-key create-reader dashboard"
    ```
 
    The first is the daemon's key; the second is your dashboard password.
 
-Check: `curl -s https://sentinalysis.formasimplex.com/api/v1/health` gives
+Check: `curl -s https://sentinel.example.com/api/v1/health` gives
 `{"status":"ok"}`.
 
-## Stage 3. Daemon (172.238.218.13)
+## Stage 3. Daemon (198.51.100.13)
 
 1. **Key file**:
 
@@ -146,10 +149,10 @@ Check: `curl -s https://sentinalysis.formasimplex.com/api/v1/health` gives
    (with the real daemon key in place of `snt_...`; [§3.2](DEPLOY.md#32-key-and-config))
 
 2. **Config** `/etc/sentinel/daemon.yaml`: the one in
-   [§7.4](DEPLOY.md#74-the-game-server-17223821813) as written (newglobalware's
-   logs, choreagry excluded from log watching, the beacon route on
-   127.0.0.1:9100 for `https://choreagry.com` and `https://www.choreagry.com`).
-   Change `containers` if you want newglobalware's Docker logs.
+   [§7.4](DEPLOY.md#74-the-game-server-1985110013) as written (`shop.example.com`'s
+   logs, `game.example.com` excluded from log watching, the beacon route on
+   127.0.0.1:9100 for `https://game.example.com` and `https://www.game.example.com`).
+   Change `containers` if you want the app server's Docker logs.
 3. **Start**:
 
    ```bash
@@ -165,15 +168,15 @@ Check: `curl -s https://sentinalysis.formasimplex.com/api/v1/health` gives
    `ReadOnlyPaths` in the unit first ([§3.2](DEPLOY.md#32-key-and-config)).
 
 Check: within a minute the dashboard's "Hub and daemons" panel lists
-`newglobalware-vps`.
+`web-01`.
 
 ## Stage 4. nginx on the game server
 
 1. Add the `location = /api/beacon` block from
-   [§7.4](DEPLOY.md#74-the-game-server-17223821813) to the choreagry.com
+   [§7.4](DEPLOY.md#74-the-game-server-1985110013) to the game.example.com
    server, and keep `access_log off` there.
-2. Make sure newglobalware's access log uses the `sentinel_combined` format
-   (§3.1) if you want its logs analysed.
+2. Make sure `shop.example.com`'s access log uses the `sentinel_combined`
+   format (§3.1) if you want its logs analysed.
 3. `sudo nginx -t && sudo systemctl reload nginx`.
 4. Do **not** open port 9100 in the firewall.
 
@@ -181,9 +184,9 @@ Check: within a minute the dashboard's "Hub and daemons" panel lists
 
 Use the `curl` beacon in [§7.5](DEPLOY.md#75-verify). Expect:
 
-- `204` from `https://choreagry.com/api/beacon`, and within 30 s the event in
+- `204` from `https://game.example.com/api/beacon`, and within 30 s the event in
   the insights API and on the dashboard
-  (`https://sentinalysis.formasimplex.com/dashboard`; any user name, and the
+  (`https://sentinel.example.com/dashboard`; any user name, and the
   reader key as the password).
 - `403` for a wrong `Origin`. That refusal shows on the dashboard's edge
   counters within 30 s, even when nothing else is being sent.
@@ -191,17 +194,17 @@ Use the `curl` beacon in [§7.5](DEPLOY.md#75-verify). Expect:
 The `deploycheck` session from this test shows up in the counts; it is one
 fake visit.
 
-## Stage 6. Switch the game on (heatwave repo)
+## Stage 6. Switch the game on (the game's repository)
 
-The game's sender is already merged into Chore-A-Gry's main and switched off.
-Before switching it on:
+The game's sender is already merged into the game's main branch and switched
+off. Before switching it on:
 
-- [ ] Settle the consent question in heatwave's `docs/TELEMETRY_PLAN.md`:
+- [ ] Settle the consent question in the game's `docs/TELEMETRY_PLAN.md`:
   confirm the PECR statistics exemption is in force, or add a consent choice.
 - [ ] Fill in the privacy contact named there.
 
-Then in heatwave, set `export const STATS = true` in `executor-wasm/config.js`,
-build and test on the Studio, and deploy as usual. The title screen's privacy
+Then in the game's repository, set `export const STATS = true` in its config,
+build and test locally, and deploy as usual. The title screen's privacy
 line and the "Share anonymous stats" switch follow that flag on their own.
 Within a minute of the deploy, a real visit appears on the dashboard.
 
