@@ -143,11 +143,23 @@ impl LogSink for GrpcSink {
                 lines: vec![],
                 parsed_lines: parsed,
             };
-            self.client
-                .send_logs_request(request)
-                .await
-                .map_err(|e| SentinelError::ServiceError(format!("log forward failed: {e}")))?;
-            Ok(entries.len())
+            match self.client.send_logs_request(request).await {
+                Ok(()) => Ok(entries.len()),
+                // A batch the hub refuses for good (too large, or a key that
+                // may not send it): retrying it can only spend the request
+                // budget, so it is dropped and logged.
+                Err(status) if super::is_permanent(&status) => {
+                    tracing::error!(
+                        entries = entries.len(),
+                        error = %status,
+                        "hub refused log batch; dropped"
+                    );
+                    Ok(0)
+                }
+                Err(e) => Err(SentinelError::ServiceError(format!(
+                    "log forward failed: {e}"
+                ))),
+            }
         })
     }
 }

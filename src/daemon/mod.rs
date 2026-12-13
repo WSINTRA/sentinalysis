@@ -396,6 +396,7 @@ pub fn build_endpoint(daemon: &DaemonConfig) -> Result<tonic::transport::Endpoin
             SentinelError::ConfigError(format!("invalid hub_addr '{}': {e}", daemon.hub_addr))
         })?
         .connect_timeout(Duration::from_secs(daemon.connect_timeout_secs.max(1)))
+        .timeout(Duration::from_secs(daemon.request_timeout_secs.max(1)))
         .tcp_nodelay(true);
 
     if tls {

@@ -81,6 +81,8 @@ rstest = "0.24"
 proptest = "1"
 tempfile = "3"
 rcgen = "0.13"
+# Paused time for the scanner's retry and back-off tests.
+tokio = { version = "1", features = ["test-util"] }
 
 [build-dependencies]
 tonic-build = "0.12"

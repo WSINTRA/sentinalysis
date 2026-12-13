@@ -298,6 +298,9 @@ pub struct DaemonConfig {
     pub connect_timeout_secs: u64,
     /// Final flush deadline on shutdown.
     pub flush_timeout_secs: u64,
+    /// Deadline for each request to the hub: a hub that accepts the
+    /// connection but never answers must not stall the daemon.
+    pub request_timeout_secs: u64,
     /// The local beacon route for app telemetry (off by default).
     pub telemetry: BeaconConfig,
 }
@@ -421,6 +424,7 @@ impl Default for DaemonConfig {
             log_buffer_max: 10_000,
             connect_timeout_secs: 10,
             flush_timeout_secs: 5,
+            request_timeout_secs: 30,
             telemetry: BeaconConfig::default(),
         }
     }
