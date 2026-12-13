@@ -152,23 +152,33 @@ impl SystemMetricRepository {
         Ok(row)
     }
 
-    /// Deletes metrics older than the retention window. Returns rows deleted.
+    /// Deletes every metric older than the retention window, in batches of
+    /// at most [`crate::db::PRUNE_BATCH`] rows until a pass deletes fewer.
+    /// Returns rows deleted.
     ///
     /// # Errors
     /// Database failure.
     pub async fn prune(&self, keep_days: u32) -> Result<u64, SentinelError> {
-        let result = sqlx::query(
-            r"DELETE FROM system_metrics
-              WHERE id IN (
-                  SELECT id FROM system_metrics
-                  WHERE timestamp < NOW() - make_interval(days => $1)
-                  LIMIT 10000
-              )",
-        )
-        .bind(keep_days.cast_signed())
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected())
+        let mut deleted_total = 0;
+        loop {
+            let deleted = sqlx::query(
+                r"DELETE FROM system_metrics
+                  WHERE id IN (
+                      SELECT id FROM system_metrics
+                      WHERE timestamp < NOW() - make_interval(days => $1)
+                      LIMIT $2
+                  )",
+            )
+            .bind(keep_days.cast_signed())
+            .bind(crate::db::PRUNE_BATCH.cast_signed())
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+            deleted_total += deleted;
+            if deleted < crate::db::PRUNE_BATCH {
+                return Ok(deleted_total);
+            }
+        }
     }
 }
 

@@ -66,7 +66,8 @@ impl TelemetryRepository {
         Ok(inserted)
     }
 
-    /// Deletes events older than `keep_days`, in bounded batches.
+    /// Deletes every event older than `keep_days`, in batches of at most
+    /// [`crate::db::PRUNE_BATCH`] rows until a pass deletes fewer.
     ///
     /// # Errors
     /// Database failure.
@@ -78,15 +79,16 @@ impl TelemetryRepository {
                   WHERE id IN (
                       SELECT id FROM telemetry_events
                       WHERE timestamp < NOW() - make_interval(days => $1)
-                      LIMIT 10000
+                      LIMIT $2
                   )",
             )
             .bind(keep_days.cast_signed())
+            .bind(crate::db::PRUNE_BATCH.cast_signed())
             .execute(&self.pool)
             .await?
             .rows_affected();
             total += deleted;
-            if deleted < 10_000 {
+            if deleted < crate::db::PRUNE_BATCH {
                 return Ok(total);
             }
         }
@@ -408,7 +410,7 @@ mod tests {
 
     fn event(i: i32) -> InsertTelemetryEvent {
         InsertTelemetryEvent {
-            app: "choreagry".into(),
+            app: "demo-game".into(),
             agent_id: "vps1".into(),
             session: "q7Z2mX0bYk4uTn1a".into(),
             seq: Some(0),

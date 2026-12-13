@@ -67,25 +67,36 @@ pub(crate) fn build_insert_query(entries: &[InsertLogEntry]) -> QueryBuilder<'_,
     query
 }
 
-/// Deletes log entries older than the retention window, in bounded batches.
-/// Returns rows deleted. Free function: the hub's retention loop uses it
-/// without holding a repository instance.
+/// Deletes every log entry older than the retention window. Each statement
+/// removes at most [`crate::db::PRUNE_BATCH`] rows, so no long lock on a
+/// small database; the statement repeats until a pass deletes fewer, so one
+/// run clears the whole backlog however large. Returns rows deleted. Free
+/// function: the hub's retention loop uses it without holding a repository
+/// instance.
 ///
 /// # Errors
 /// Database failure.
 pub async fn prune_log_entries(pool: &PgPool, keep_days: u32) -> Result<u64, SentinelError> {
-    let result = sqlx::query(
-        r"DELETE FROM log_entries
-          WHERE id IN (
-              SELECT id FROM log_entries
-              WHERE timestamp < NOW() - make_interval(days => $1)
-              LIMIT 10000
-          )",
-    )
-    .bind(keep_days.cast_signed())
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected())
+    let mut deleted_total = 0;
+    loop {
+        let deleted = sqlx::query(
+            r"DELETE FROM log_entries
+              WHERE id IN (
+                  SELECT id FROM log_entries
+                  WHERE timestamp < NOW() - make_interval(days => $1)
+                  LIMIT $2
+              )",
+        )
+        .bind(keep_days.cast_signed())
+        .bind(crate::db::PRUNE_BATCH.cast_signed())
+        .execute(pool)
+        .await?
+        .rows_affected();
+        deleted_total += deleted;
+        if deleted < crate::db::PRUNE_BATCH {
+            return Ok(deleted_total);
+        }
+    }
 }
 
 #[cfg(test)]
