@@ -13,12 +13,12 @@ use tonic::Request;
 
 use sentinel::db::repositories::api_key_repo::{ApiKeyRepository, InsertApiKey};
 use sentinel::db::repositories::telemetry_repo::{InsertTelemetryEvent, TelemetryRepository};
-use sentinel::hub::auth::{AuthService, generate_key, hash_key};
 use sentinel::hub::grpc::IngestService;
 use sentinel::hub::http::{HttpState, configure};
 use sentinel::hub::pb::ingest_server::Ingest;
 use sentinel::hub::pb::{TelemetryEvent, TelemetryRequest};
 use sentinel::hub::telemetry_stats::TelemetryStats;
+use sentinel_auth::{AuthService, generate_key, hash_key};
 
 async fn pool() -> Option<sqlx::PgPool> {
     let url = std::env::var("SENTINEL_TEST_DATABASE_URL").ok()?;
@@ -230,7 +230,7 @@ async fn test_read_api_with_reader_key() {
     let reader = key(&pool, &["read:telemetry"], None, &[]).await;
     let ingest_only = key(&pool, &["ingest:telemetry"], Some("pg-agent"), &[]).await;
     let state = web::Data::new(HttpState {
-        auth: AuthService::with_pool(pool.clone()),
+        auth: AuthService::new(std::sync::Arc::new(ApiKeyRepository::new(pool.clone()))),
         telemetry: TelemetryRepository::new(pool.clone()),
         stats: TelemetryStats::new(),
     });

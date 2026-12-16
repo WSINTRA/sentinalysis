@@ -692,3 +692,53 @@ cannot be matched, so there is no unique-visitor count over a whole window.
 | Daemon logs `hub refused telemetry batch; dropped` | The key lacks `ingest:telemetry`. |
 | Every visitor counts as the same person, or everyone gets `429` | nginx is not setting `X-Real-IP`, or a CDN hides the address (use `real_ip`). |
 | Dashboard keeps asking for a password | Wrong key, or it is not a reader key (`403` means a valid key without `read:telemetry`). |
+
+## 8. Read service (`sentiread`)
+
+`sentiread` is a second binary in the workspace: it reads the same Postgres
+and serves the telemetry insights API with **per-app key scoping** — a
+`read:telemetry` key sees exactly the apps on its `api_keys.telemetry_apps`
+row (empty = none), `/api/v1/telemetry/apps` returns that list, and
+`/insights` for any other app is `403`. It never writes and never ingests.
+The hub's own read API and dashboard keep working unchanged; run `sentiread`
+when you want an independent read path (e.g. per-client keys for a future
+standalone frontend).
+
+### 8.1 Read-only role
+
+The service is meant to connect with a role that cannot write, so a bug
+cannot touch data:
+
+```sql
+CREATE ROLE sentinel_read LOGIN PASSWORD 'CHANGE-ME';
+GRANT CONNECT ON DATABASE sentinel TO sentinel_read;
+GRANT USAGE ON SCHEMA public TO sentinel_read;
+GRANT SELECT ON api_keys, telemetry_events TO sentinel_read;
+```
+
+### 8.2 Install
+
+```bash
+cargo build --release          # builds sentinel and sentiread
+install -m 0755 target/release/sentiread /usr/local/bin/sentiread
+cp deploy/sentiread.env.example /etc/sentinel/sentiread.env
+# edit: DATABASE_URL=postgresql://sentinel_read:...@127.0.0.1/sentinel
+cp deploy/systemd/sentiread.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now sentiread
+```
+
+Optional `/etc/sentinel/sentiread.yaml` overrides the bind (defaults
+`127.0.0.1:8081`); a non-loopback bind is refused without nginx in front,
+the same rule as the hub's HTTP side. nginx proxies the public name to
+`127.0.0.1:8081` exactly as it does for the hub's dashboard.
+
+### 8.3 Keys
+
+```bash
+sentinel hub-key create-reader client-acme --telemetry-app acme-game
+```
+
+The key is scoped at creation; there is no in-place "allow read" command —
+re-issue the key to change its apps (the running service picks the change
+up within the 60s key-cache TTL). A key with no `--telemetry-app` sees no
+apps at all.

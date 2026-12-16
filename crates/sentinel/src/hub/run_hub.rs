@@ -7,14 +7,15 @@ use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Identity, ServerTlsConfig};
 
+use crate::db::repositories::api_key_repo::ApiKeyRepository;
 use crate::db::repositories::telemetry_repo::TelemetryRepository;
 use crate::error::SentinelError;
-use crate::hub::auth::AuthService;
 use crate::hub::grpc::IngestService;
 use crate::hub::http::{self, HttpState};
 use crate::hub::pb::ingest_server::IngestServer;
 use crate::hub::retention;
 use crate::hub::telemetry_stats::TelemetryStats;
+use sentinel_auth::AuthService;
 
 /// Runs the hub until SIGINT/SIGTERM.
 ///
@@ -42,8 +43,8 @@ pub async fn run(pool: PgPool, config: crate::config::Config) -> Result<(), Sent
     // Two authenticators with separate caches and attempt budgets: dashboard
     // use never spends a daemon's. Built here so their rate limiters can be
     // swept for addresses that have gone quiet.
-    let grpc_auth = AuthService::with_pool(pool.clone());
-    let http_auth = AuthService::with_pool(pool.clone());
+    let grpc_auth = AuthService::new(Arc::new(ApiKeyRepository::new(pool.clone())));
+    let http_auth = AuthService::new(Arc::new(ApiKeyRepository::new(pool.clone())));
     let limiter_task = tokio::spawn(sweep_limiters(
         grpc_auth.clone(),
         http_auth.clone(),
@@ -131,7 +132,7 @@ async fn sweep_limiters(grpc_auth: AuthService, http_auth: AuthService, cancel: 
 /// # Errors
 /// Database or migration failure.
 pub async fn run_migrations(pool: &PgPool) -> Result<(), SentinelError> {
-    sqlx::migrate!("./migrations")
+    sqlx::migrate!("../../migrations")
         .run(pool)
         .await
         .map_err(|e| SentinelError::DatabaseError(sqlx::Error::from(e)))

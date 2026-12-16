@@ -26,6 +26,11 @@ reports to it. Nothing is reported unless a daemon is running.
   [`docs/telemetry-client.md`](docs/telemetry-client.md).
 - **`hub-key`**: create / list / revoke agent API keys; `--telemetry-app`,
   `allow-telemetry` and `create-reader` for app telemetry.
+- **Read service** (`sentiread`): a separate binary that reads the same
+  Postgres with its own per-app key scoping — a `read:telemetry` key sees
+  exactly the apps on its key row (empty = none). Intended to run against a
+  read-only DB role; the hub's own read API and dashboard stay until the
+  standalone frontend replaces them.
 
 Identity is the API key: the hub reads `agent_id`/`hostname` from the key row.
 The wire protocol (`proto/sentinel.proto`) carries no identity fields.
@@ -85,17 +90,22 @@ certificates (mTLS) are not supported; the API key is the identity.
 
 ## Layout
 
+Cargo workspace; `migrations/` at the root is shared by both services.
+
 ```
-proto/sentinel.proto   gRPC contract
-migrations/            consolidated schema + telemetry_events
-src/log_scanner/       tailer, parsers, filter, classifier, pipeline
-src/telemetry/         beacon envelope, UA families, day-salted visitor hash
-src/hub/               grpc, auth, validate, retention, keys_cli, http + dashboard
-src/daemon/            forwarding client, host logs, metrics, Docker logs, beacon route
-src/db/                pool + repositories
-src/wire.rs            protocol limits both roles share
-src/net.rs             loopback / Tailscale address checks
-deploy/                systemd units and env example (see DEPLOY.md)
+crates/sentinel/        the hub + daemon binary
+  proto/sentinel.proto  gRPC contract
+  src/log_scanner/      tailer, parsers, filter, classifier, pipeline
+  src/telemetry/        beacon envelope, UA families, day-salted visitor hash
+  src/hub/              grpc, validate, retention, keys_cli, http + dashboard
+  src/daemon/           forwarding client, host logs, metrics, Docker logs, beacon route
+  src/db/               pool + repositories
+  src/wire.rs           protocol limits both roles share
+  src/net.rs            loopback / Tailscale address checks
+crates/sentinel-auth/   API-key auth shared by the hub and the read service
+crates/sentiread/       standalone telemetry read service (per-app key scoping)
+migrations/             consolidated schema + telemetry_events (shared)
+deploy/                 systemd units and env examples (see DEPLOY.md)
 ```
 
 ## Differences from v1
@@ -111,8 +121,9 @@ cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
 Four tailer tests are ignored on macOS (FSEvents timing). The Postgres tests in
-`tests/telemetry_pg.rs`, `tests/retention_pg.rs` and `tests/keys_pg.rs` run only
-with `SENTINEL_TEST_DATABASE_URL` set to a disposable database (they apply the
+`crates/sentinel/tests/telemetry_pg.rs`, `tests/retention_pg.rs`, `tests/keys_pg.rs`
+and `crates/sentiread/tests/read_pg.rs` run only with
+`SENTINEL_TEST_DATABASE_URL` set to a disposable database (they apply the
 migrations to it):
 
 ```bash

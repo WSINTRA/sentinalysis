@@ -211,9 +211,19 @@ Within a minute of the deploy, a real visit appears on the dashboard.
 To switch it off again: `STATS = false` and deploy. Players can also turn it
 off themselves from the menu, with Global Privacy Control, or with `?stats=0`.
 
+## Stage 7. Read service (optional)
+
+Only when you want the independent, per-app-scoped read path (DEPLOY.md
+section 8): create the `sentinel_read` role, install `sentiread` with
+`/etc/sentinel/sentiread.env` pointing at it, proxy nginx to
+`127.0.0.1:8081`, and issue scoped reader keys
+(`hub-key create-reader <name> --telemetry-app <app>`). The hub's own
+dashboard and read API are unaffected and can stay as they are.
+
 ## Updating later
 
 Build the new binary (stage 1), install it on each server, and
-`sudo systemctl restart sentinel-hub` or `sentinel-daemon`. The hub applies
-any new database migration itself on start. While the hub restarts, the
-daemon keeps beacons in memory and sends them once the hub is back.
+`sudo systemctl restart sentinel-hub` or `sentinel-daemon` (or `sentiread`).
+The hub applies any new database migration itself on start. While the hub
+restarts, the daemon keeps beacons in memory and sends them once the hub is
+back.

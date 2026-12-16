@@ -330,7 +330,9 @@ async fn test_beacon_config_refuses_public_listen() {
 
 #[actix_web::test]
 async fn test_example_config_excludes_demo_game_logs_and_validates() {
-    let config = sentinel::config::Config::load("config.example.yaml").unwrap();
+    // The example config lives at the workspace root, not in the crate.
+    let path = format!("{}/../../config.example.yaml", env!("CARGO_MANIFEST_DIR"));
+    let config = sentinel::config::Config::load(&path).unwrap();
     let watch = &config.log_watching;
     assert!(
         watch

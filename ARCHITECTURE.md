@@ -32,8 +32,8 @@ key per host.
 
 ## The three things a daemon reports
 
-From `src/daemon/mod.rs` (`run`), the main loop always runs metrics, and
-optionally runs the two log paths:
+From `crates/sentinel/src/daemon/mod.rs` (`run`), the main loop always runs
+metrics, and optionally runs the two log paths:
 
 | Data | Gate | Interval (default) | Source |
 |------|------|--------------------|--------|
@@ -41,9 +41,11 @@ optionally runs the two log paths:
 | **Host logs** (nginx access + `auth.log`) | `daemon.logs_enabled: true` | `log_flush_interval_secs: 5`, batches of `log_batch_size: 100` | `src/daemon/logs.rs` + `src/log_scanner/` |
 | **Docker container logs** | `daemon.containers: [names]` | same flush interval | `src/daemon/docker_logs.rs` |
 
+(Paths in the table are relative to `crates/sentinel/`.)
+
 ## The host-log pipeline
 
-`src/log_scanner/` does the real work, entirely on the daemon:
+`crates/sentinel/src/log_scanner/` does the real work, entirely on the daemon:
 
 1. **Tail** — `tailer/mod.rs` uses `notify` (inotify) to watch
    `/var/log/nginx/*-access.log` and `/var/log/auth.log`, reads existing content
@@ -236,28 +238,42 @@ relayed by the daemon's loopback beacon route, stored in `telemetry_events`
 optional HTTP side (`/api/v1/telemetry/*`, `/dashboard`). DEPLOY.md section 7
 has the setup; `docs/telemetry-client.md` the page side.
 
+**`sentiread`** is the second read path: a separate binary in the same
+workspace that reads the same Postgres (intended: a read-only role) and
+serves the same insights queries with per-app key scoping — a
+`read:telemetry` key sees exactly the apps on its `api_keys.telemetry_apps`
+row, empty = none, and `/insights` for any other app is 403. It never
+writes and never ingests; the hub's read API and dashboard stay until the
+standalone frontend (planned: React + Vite + Mantine in `web/`) replaces
+them. Authentication is the shared `sentinel-auth` crate, not a copy.
+
 ## Supporting source files
 
 - Roles & architecture: `README.md`, `DEPLOY.md` (roles table)
-- Binary modes: `src/main.rs`, `src/lib.rs`
-- gRPC contract (no identity fields): `proto/sentinel.proto`
-- Schema: `migrations/20261001000000_initial_schema.sql`
-- Hub startup / migration / retention: `src/hub/run_hub.rs`, `src/hub/retention.rs`
-- Ingestion + auth + validation: `src/hub/grpc.rs`, `src/hub/auth.rs`, `src/hub/validate.rs`
-- Key management: `src/hub/keys_cli.rs`
-- Daemon loop, connect/backoff, transport guard: `src/daemon/mod.rs`
-- Host-log forwarding sink: `src/daemon/logs.rs`
-- Metrics collection: `src/daemon/metrics.rs`
-- Docker log tailing: `src/daemon/docker_logs.rs`
-- Bounded log buffer: `src/daemon/batcher.rs`
-- Pipeline parse→filter→classify: `src/log_scanner/pipeline.rs`, `filter.rs`,
-  `classifier/mod.rs`
-- Tailing & rotation: `src/log_scanner/tailer/mod.rs`
-- Defaults (intervals, buffers, batch sizes): `src/config.rs`
-- App telemetry: `src/telemetry/` (envelope, UA, visitor hash),
+- Binary modes: `crates/sentinel/src/main.rs`, `crates/sentinel/src/lib.rs`
+- gRPC contract (no identity fields): `crates/sentinel/proto/sentinel.proto`
+- Schema (shared by both services): `migrations/20261001000000_initial_schema.sql`
+- Hub startup / migration / retention: `crates/sentinel/src/hub/run_hub.rs`, `src/hub/retention.rs`
+- Ingestion + validation: `crates/sentinel/src/hub/grpc.rs`, `src/hub/validate.rs`
+- API-key auth (shared by hub and read service): `crates/sentinel-auth/src/lib.rs`
+- Key management: `crates/sentinel/src/hub/keys_cli.rs`
+- Read service: `crates/sentiread/src/http.rs` (per-app API),
+  `src/store.rs` (read-only KeyStore), `src/config.rs` (bind guard),
+  `tests/read_http.rs` + `tests/read_pg.rs` (scoping)
+- Daemon loop, connect/backoff, transport guard: `crates/sentinel/src/daemon/mod.rs`
+- Host-log forwarding sink: `crates/sentinel/src/daemon/logs.rs`
+- Metrics collection: `crates/sentinel/src/daemon/metrics.rs`
+- Docker log tailing: `crates/sentinel/src/daemon/docker_logs.rs`
+- Bounded log buffer: `crates/sentinel/src/daemon/batcher.rs`
+- Pipeline parse→filter→classify: `crates/sentinel/src/log_scanner/pipeline.rs`,
+  `filter.rs`, `classifier/mod.rs`
+- Tailing & rotation: `crates/sentinel/src/log_scanner/tailer/mod.rs`
+- Defaults (intervals, buffers, batch sizes): `crates/sentinel/src/config.rs`
+- App telemetry: `crates/sentinel/src/telemetry/` (envelope, UA, visitor hash),
   `src/daemon/beacon.rs` (beacon route + forwarding), `src/hub/grpc.rs`
   (`send_telemetry`), `src/db/repositories/telemetry_repo.rs` (storage,
   insights), `src/hub/http.rs` + `src/hub/dashboard/` (read API, dashboard),
   `migrations/20261209000000_telemetry.sql`
 - Hardened units (adm group, key file, Docker ACL path):
-  `deploy/systemd/sentinel-daemon.service`, `sentinel-hub.service`
+  `deploy/systemd/sentinel-daemon.service`, `sentinel-hub.service`,
+  `sentiread.service`

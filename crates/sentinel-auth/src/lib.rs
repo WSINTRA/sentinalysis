@@ -1,4 +1,4 @@
-//! API-key authentication for the hub's gRPC path.
+//! API-key authentication shared by the hub and the read service.
 //!
 //! Verification path, cheapest steps first, so unauthenticated traffic
 //! cannot burn CPU:
@@ -11,16 +11,22 @@
 //! 4. indexed DB lookup by `key_id` — one row, no scan
 //! 5. argon2 verify — exactly one, only on cache miss
 //!
-//! The resolved [`Principal`] carries the trusted identity from the key
-//! row: nothing about identity ever comes from the wire.
+//! The resolved [`Principal`] carries the trusted identity from the
+//! key row: nothing about identity ever comes from the wire. The key row
+//! shape ([`ApiKeyRow`]) and the [`KeyStore`] trait live here too, so both
+//! services verify against the same `api_keys` table with one
+//! implementation.
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use argon2::password_hash::{PasswordHash, PasswordVerifier};
 use argon2::{Argon2, PasswordHasher};
 use base64::Engine;
+use chrono::{DateTime, Utc};
 use governor::clock::DefaultClock;
 use governor::state::keyed::DashMapStateStore;
 use governor::{Quota, RateLimiter};
@@ -30,9 +36,55 @@ use sha2::{Digest, Sha256};
 use std::num::NonZeroU32;
 use std::sync::OnceLock;
 use tokio::sync::RwLock;
+use uuid::Uuid;
 
-use crate::db::repositories::api_key_repo::{ApiKeyRepository, ApiKeyRow, KeyStore};
-use crate::error::SentinelError;
+/// A boxed, `Send`, lifetime-bound future, so that [`KeyStore`] can be
+/// used as `dyn KeyStore`.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Failures of the operations this crate performs against a key store or
+/// its hash function. The message carries the context from the caller.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct StoreError(pub String);
+
+/// Full key row as stored (never exposes the raw secret — only its
+/// argon2 `hash`).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ApiKeyRow {
+    pub id: Uuid,
+    pub name: String,
+    pub hash: String,
+    pub permissions: Vec<String>,
+    pub key_id: String,
+    pub agent_id: Option<String>,
+    pub hostname: Option<String>,
+    /// Apps this key may relay or read telemetry for (empty = none).
+    pub telemetry_apps: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl ApiKeyRow {
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.revoked_at.is_none()
+    }
+}
+
+/// What an authentication service needs from the key store. A trait so the
+/// service can be exercised without a database.
+pub trait KeyStore: Send + Sync {
+    /// The active (non-revoked) key row for `key_id`.
+    fn find_active_by_key_id<'s>(
+        &'s self,
+        key_id: &'s str,
+    ) -> BoxFuture<'s, Result<Option<ApiKeyRow>, StoreError>>;
+
+    /// Records that the key with id `id` was used.
+    fn touch_last_used(&self, id: Uuid) -> BoxFuture<'_, Result<(), StoreError>>;
+}
 
 /// API-key wire format: `snt_<8 hex>_<43 base64url>`.
 pub const KEY_PREFIX: &str = "snt_";
@@ -102,7 +154,7 @@ pub struct Principal {
     agent_id: Option<String>,
     /// Present only for agent keys (trusted hostname, set at key creation).
     hostname: Option<String>,
-    /// Apps this key may relay telemetry for (empty = none).
+    /// Apps this key may relay or read telemetry for (empty = none).
     telemetry_apps: Vec<String>,
 }
 
@@ -173,6 +225,20 @@ impl Principal {
     #[must_use]
     pub fn may_relay(&self, app: &str) -> bool {
         self.telemetry_apps.iter().any(|a| a == app)
+    }
+
+    /// True when this key may read telemetry for `app` (same allowlist as
+    /// [`Principal::may_relay`]: the key row decides, empty = none).
+    #[must_use]
+    pub fn may_read(&self, app: &str) -> bool {
+        self.may_relay(app)
+    }
+
+    /// The apps this key may read telemetry for (empty = none). The read
+    /// API serves exactly this list.
+    #[must_use]
+    pub fn read_apps(&self) -> &[String] {
+        &self.telemetry_apps
     }
 }
 
@@ -291,12 +357,6 @@ impl AuthService {
         }
     }
 
-    /// An authentication service backed by the hub's Postgres pool.
-    #[must_use]
-    pub fn with_pool(pool: sqlx::PgPool) -> Self {
-        Self::new(Arc::new(ApiKeyRepository::new(pool)))
-    }
-
     /// Forgets every cached principal of the key with this `key_id`, so a
     /// revocation takes effect at once in **this** process. `hub-key revoke`
     /// runs in another process and cannot reach this cache: there a revoked
@@ -338,7 +398,7 @@ impl AuthService {
             .store
             .find_active_by_key_id(key_id)
             .await
-            .map_err(|e| AuthError::Storage(e.to_string()))?
+            .map_err(|e| AuthError::Storage(e.0))?
             .ok_or(AuthError::UnknownKey)?;
 
         verify_hash(&row.hash, raw_key).map_err(|_| AuthError::BadSignature)?;
@@ -428,21 +488,20 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// Hashes a raw key for storage (argon2id, default OWASP params).
 ///
 /// # Errors
-/// `SentinelError::Internal` on hash-generation failure (should not happen).
-pub fn hash_key(raw_key: &str) -> Result<String, SentinelError> {
+/// [`StoreError`] on hash-generation failure (should not happen).
+pub fn hash_key(raw_key: &str) -> Result<String, StoreError> {
     use argon2::password_hash::SaltString;
     use argon2::password_hash::rand_core::OsRng as HashRng;
     let salt = SaltString::generate(&mut HashRng);
     let hash = Argon2::default()
         .hash_password(raw_key.as_bytes(), &salt)
-        .map_err(|e| SentinelError::Internal(format!("argon2 failure: {e}")))?;
+        .map_err(|e| StoreError(format!("argon2 failure: {e}")))?;
     Ok(hash.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::repositories::api_key_repo::BoxFuture;
 
     // ---- key format ----
 
@@ -542,6 +601,21 @@ mod tests {
         assert_eq!(principal.key_id(), "a1b2c3d4");
     }
 
+    #[test]
+    fn principal_read_allowlist_matches_relay_allowlist() {
+        let principal = Principal {
+            key_id: "a1b2c3d4".into(),
+            permissions: HashSet::from([Permission::ReadTelemetry]),
+            agent_id: None,
+            hostname: None,
+            telemetry_apps: vec!["demo-game".into()],
+        };
+        assert!(principal.may_read("demo-game"));
+        assert!(!principal.may_read("other"));
+        assert!(!principal.may_read(""));
+        assert_eq!(principal.read_apps(), ["demo-game".to_string()].as_slice());
+    }
+
     // ---- hashing ----
 
     #[test]
@@ -566,10 +640,32 @@ mod tests {
 
     // ---- IP budget ----
 
+    /// A key store with fixed rows, so authentication runs without a
+    /// database.
+    struct FakeStore {
+        rows: Vec<ApiKeyRow>,
+    }
+
+    impl KeyStore for FakeStore {
+        fn find_active_by_key_id<'s>(
+            &'s self,
+            key_id: &'s str,
+        ) -> BoxFuture<'s, Result<Option<ApiKeyRow>, StoreError>> {
+            Box::pin(async move { Ok(self.rows.iter().find(|r| r.key_id == key_id).cloned()) })
+        }
+
+        fn touch_last_used(&self, _id: Uuid) -> BoxFuture<'_, Result<(), StoreError>> {
+            Box::pin(async move { Ok(()) })
+        }
+    }
+
+    fn empty_service() -> AuthService {
+        AuthService::new(Arc::new(FakeStore { rows: Vec::new() }))
+    }
+
     #[tokio::test]
     async fn ip_budget_blocks_after_limit() {
-        let pool = sqlx::PgPool::connect_lazy("postgresql://test:test@localhost/none").unwrap();
-        let service = AuthService::with_pool(pool);
+        let service = empty_service();
         for _ in 0..MAX_AUTH_ATTEMPTS_PER_MINUTE {
             assert!(service.check_ip_budget("10.1.2.3").is_ok());
         }
@@ -584,8 +680,7 @@ mod tests {
     /// Sweeping the limiter must not free budget that is already spent.
     #[tokio::test]
     async fn test_retain_recent_keeps_spent_budget_spent() {
-        let pool = sqlx::PgPool::connect_lazy("postgresql://test:test@localhost/none").unwrap();
-        let service = AuthService::with_pool(pool);
+        let service = empty_service();
         for _ in 0..MAX_AUTH_ATTEMPTS_PER_MINUTE {
             service.check_ip_budget("10.1.2.3").unwrap();
         }
@@ -599,25 +694,6 @@ mod tests {
     }
 
     // ---- cache ----
-
-    /// A key store with fixed rows, so authentication runs without a
-    /// database.
-    struct FakeStore {
-        rows: Vec<ApiKeyRow>,
-    }
-
-    impl KeyStore for FakeStore {
-        fn find_active_by_key_id<'s>(
-            &'s self,
-            key_id: &'s str,
-        ) -> BoxFuture<'s, Result<Option<ApiKeyRow>, SentinelError>> {
-            Box::pin(async move { Ok(self.rows.iter().find(|r| r.key_id == key_id).cloned()) })
-        }
-
-        fn touch_last_used(&self, _id: uuid::Uuid) -> BoxFuture<'_, Result<(), SentinelError>> {
-            Box::pin(async move { Ok(()) })
-        }
-    }
 
     /// A stored key for `agent`: the raw key and its row.
     fn stored_key(agent: &str) -> (String, ApiKeyRow) {

@@ -13,7 +13,6 @@ pub mod pb {
     tonic::include_proto!("sentinel.v1");
 }
 
-pub mod auth;
 pub mod grpc;
 pub mod http;
 pub mod keys_cli;

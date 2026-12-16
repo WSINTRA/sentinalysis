@@ -2467,6 +2467,7 @@ dependencies = [
  "regex",
  "ring",
  "rstest",
+ "sentinel-auth",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -2480,6 +2481,46 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-build",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "sentinel-auth"
+version = "0.2.0"
+dependencies = [
+ "argon2",
+ "base64",
+ "chrono",
+ "governor",
+ "rand 0.8.8",
+ "regex",
+ "sha2",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "sentiread"
+version = "0.2.0"
+dependencies = [
+ "actix-web",
+ "base64",
+ "chrono",
+ "clap",
+ "dotenvy",
+ "sentinel",
+ "sentinel-auth",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",

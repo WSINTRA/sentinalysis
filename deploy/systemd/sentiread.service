@@ -1,0 +1,52 @@
+# Sentinel read service: per-app telemetry read API (state lives in Postgres).
+# Install: cp to /etc/systemd/system/, then
+#   systemctl daemon-reload && systemctl enable --now sentiread
+# Requires /etc/sentinel/sentiread.env (DATABASE_URL — use the read-only role)
+# and optionally /etc/sentinel/sentiread.yaml (bind host/port).
+# See DEPLOY.md section 8.
+
+[Unit]
+Description=Sentinel telemetry read service
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sentinel
+Group=sentinel
+EnvironmentFile=/etc/sentinel/sentiread.env
+ExecStart=/usr/local/bin/sentiread --config /etc/sentinel/sentiread.yaml
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+# The service speaks TCP (HTTP, Postgres); nothing else.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+LimitNOFILE=4096
+TasksMax=64
+MemoryMax=256M
+# Config and env file.
+ReadOnlyPaths=/etc/sentinel
+
+[Install]
+WantedBy=multi-user.target

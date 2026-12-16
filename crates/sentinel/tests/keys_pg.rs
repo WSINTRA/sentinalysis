@@ -5,9 +5,10 @@
 //! (migrations are applied to it), e.g.
 //! `SENTINEL_TEST_DATABASE_URL=postgresql://localhost/sentinel_test`.
 
+use sentinel_auth::{AuthError, AuthService};
+
 use sentinel::db::pool::create_pool;
 use sentinel::db::repositories::api_key_repo::ApiKeyRepository;
-use sentinel::hub::auth::{AuthError, AuthService};
 use sentinel::hub::keys_cli::{HubKeyAction, run as run_hub_key};
 
 struct TestDatabase {
@@ -106,11 +107,11 @@ async fn test_revoked_key_stops_authenticating_once_the_cache_forgets_it() {
         eprintln!("SENTINEL_TEST_DATABASE_URL not set; skipping");
         return;
     };
-    let (raw, key_id) = sentinel::hub::auth::generate_key();
+    let (raw, key_id) = sentinel_auth::generate_key();
     ApiKeyRepository::new(db.pool.clone())
         .create(&sentinel::db::repositories::api_key_repo::InsertApiKey {
             name: format!("revoke-{key_id}"),
-            hash: sentinel::hub::auth::hash_key(&raw).unwrap(),
+            hash: sentinel_auth::hash_key(&raw).unwrap(),
             permissions: vec!["ingest:logs".into()],
             key_id: key_id.clone(),
             agent_id: Some(format!("revoke-{key_id}")),
@@ -119,7 +120,7 @@ async fn test_revoked_key_stops_authenticating_once_the_cache_forgets_it() {
         })
         .await
         .unwrap();
-    let service = AuthService::with_pool(db.pool.clone());
+    let service = AuthService::new(std::sync::Arc::new(ApiKeyRepository::new(db.pool.clone())));
     service.authenticate(&raw).await.expect("active key");
 
     run_hub_key(

@@ -1,0 +1,560 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Sentinel v2 — Project Overview</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --fg: #1d1d1f; --muted: #6e6e73; --line: #d9d9de; --bg: #fafafa;
+    --card: #ffffff; --accent: #3a6fd8; --accent-soft: #eaf0fc;
+    --hi: #c0392b; --hi-soft: #fdecea; --med: #b7791f; --med-soft: #fdf3e3;
+    --lo: #2e8b57; --lo-soft: #e9f7ef; --code-bg: #f2f2f4;
+    --bar: #3a6fd8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #ececf0; --muted: #9a9aa2; --line: #34343a; --bg: #141416;
+      --card: #1c1c1f; --accent: #6f9cf0; --accent-soft: #1d2740;
+      --hi: #e57368; --hi-soft: #3a201e; --med: #d9a441; --med-soft: #33291a;
+      --lo: #5fbf8a; --lo-soft: #1c2f25; --code-bg: #232326; --bar: #6f9cf0;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: var(--fg); background: var(--bg);
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px 80px; }
+  header.hero { padding: 48px 0 8px; }
+  header.hero h1 { font-size: 30px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  header.hero .sub { color: var(--muted); font-size: 15px; max-width: 760px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 0; }
+  .chip {
+    font-size: 12px; padding: 3px 10px; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--card); color: var(--muted);
+  }
+  .chip b { color: var(--fg); font-weight: 600; }
+  nav.toc {
+    position: sticky; top: 0; z-index: 5; background: color-mix(in srgb, var(--bg) 88%, transparent);
+    backdrop-filter: blur(8px); border-bottom: 1px solid var(--line);
+    margin: 24px -24px 0; padding: 10px 24px; display: flex; flex-wrap: wrap; gap: 4px 18px;
+    font-size: 13px;
+  }
+  nav.toc a { color: var(--muted); text-decoration: none; }
+  nav.toc a:hover { color: var(--accent); }
+  h2 {
+    font-size: 20px; margin: 48px 0 4px; padding-top: 8px; letter-spacing: -0.01em;
+  }
+  h2 .no { color: var(--muted); font-weight: 400; margin-right: 8px; }
+  h3 { font-size: 15px; margin: 26px 0 6px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  p { margin: 8px 0; max-width: 860px; }
+  .lede { color: var(--muted); max-width: 860px; }
+  section { border-top: 1px solid var(--line); margin-top: 36px; padding-top: 4px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 14px 16px; margin: 12px 0;
+  }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+  table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 13.5px; }
+  th, td { text-align: left; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; white-space: nowrap; }
+  td.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  code, .mono {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 12.5px; background: var(--code-bg); border-radius: 4px; padding: 1px 5px;
+  }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px;
+    padding: 12px 14px; overflow-x: auto; font-size: 12.5px; line-height: 1.5;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  pre code { background: none; padding: 0; }
+  .badge {
+    display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: .04em;
+    padding: 2px 8px; border-radius: 999px; text-transform: uppercase; white-space: nowrap;
+  }
+  .badge.hi { background: var(--hi-soft); color: var(--hi); }
+  .badge.med { background: var(--med-soft); color: var(--med); }
+  .badge.lo { background: var(--lo-soft); color: var(--lo); }
+  .bug { border-left: 3px solid var(--line); }
+  .bug.hi { border-left-color: var(--hi); }
+  .bug.med { border-left-color: var(--med); }
+  .bug.lo { border-left-color: var(--lo); }
+  .bug h4 { margin: 0 0 4px; font-size: 14.5px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+  .bug .ref { font-size: 12px; color: var(--muted); font-family: ui-monospace, Menlo, monospace; }
+  .bug p { margin: 4px 0; font-size: 13.5px; max-width: 900px; }
+  .flow { display: flex; flex-direction: column; gap: 0; margin: 14px 0; }
+  .flow .row { display: flex; align-items: stretch; gap: 10px; flex-wrap: wrap; }
+  .node {
+    background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+    padding: 8px 12px; font-size: 13px; flex: 1; min-width: 150px;
+  }
+  .node b { display: block; font-size: 13px; }
+  .node span { color: var(--muted); font-size: 12px; }
+  .arrow { align-self: center; color: var(--muted); font-size: 18px; padding: 2px 0; }
+  ul, ol { margin: 8px 0; padding-left: 22px; max-width: 880px; }
+  li { margin: 4px 0; }
+  .kgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin: 12px 0; }
+  .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .kpi b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+  .kpi span { color: var(--muted); font-size: 12.5px; }
+  .note {
+    border-left: 3px solid var(--accent); background: var(--accent-soft);
+    padding: 10px 14px; border-radius: 0 8px 8px 0; font-size: 13.5px; margin: 12px 0; max-width: 900px;
+  }
+  footer { margin-top: 60px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 12.5px; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <h1>Sentinel v2 — Project Overview</h1>
+  <div class="sub">
+    A single Rust binary that runs as a central <b>hub</b> (gRPC ingestion → Postgres) and as a
+    per-server <b>daemon</b> (tail → parse → filter → classify → forward), plus an optional
+    anonymous <b>app-telemetry</b> path. This document covers what was created, how it works,
+    what exists today, the bugs worth watching, where it can go, and what to build next.
+  </div>
+  <div class="meta">
+    <span class="chip">version <b>0.2.0</b></span>
+    <span class="chip">edition <b>Rust 2024</b></span>
+    <span class="chip">~<b>13,500</b> lines of Rust</span>
+    <span class="chip">tests <b>313 passing</b> (verified 2026-12-11)</span>
+    <span class="chip">fmt + clippy <b>-D warnings clean</b></span>
+    <span class="chip">overview generated <b>2026-12-11</b></span>
+  </div>
+</header>
+
+<nav class="toc">
+  <a href="#created">1 · What's created</a>
+  <a href="#how">2 · How it works</a>
+  <a href="#exist">3 · What exists now</a>
+  <a href="#bugs">4 · Bug watchlist</a>
+  <a href="#direction">5 · Direction</a>
+  <a href="#next">6 · What's next</a>
+</nav>
+
+<!-- ============================================================ -->
+<section id="created">
+<h2><span class="no">1</span>What's created</h2>
+<p class="lede">
+Sentinel v2 is a deliberate rebuild of Sentinel: the v1 TUI, REST API, React dashboard and
+separate local-DB agent were removed (v1 lives in git history up to commit <code>2b10905</code>).
+What exists now is one deployable binary with two roles and one key tool.
+</p>
+
+<div class="kgrid">
+  <div class="kpi"><b>Hub</b><span>passive gRPC ingestion server: API-key auth, validation, Postgres storage, daily retention, optional telemetry read API + dashboard</span></div>
+  <div class="kpi"><b>Daemon</b><span>stateless forwarder per monitored server: host logs, system metrics, Docker logs, app-telemetry beacon route. No local database.</span></div>
+  <div class="kpi"><b>hub-key</b><span>CLI for agent keys and reader keys: create, create-reader, allow-telemetry, list, revoke</span></div>
+  <div class="kpi"><b>Telemetry</b><span>anonymous app beacons relayed by the daemon: same-day visitor hash, UA reduced to families, IP/UA dropped at the edge</span></div>
+</div>
+
+<h3>Feature inventory</h3>
+<table>
+  <tr><th>Area</th><th>What was built</th><th>Where</th></tr>
+  <tr><td>gRPC contract</td><td>3 RPCs — <code>SendMetrics</code>, <code>SendLogs</code>, <code>SendTelemetry</code>; proto3, codegen via <code>build.rs</code> into <code>hub::pb</code>. Deliberately carries <b>no identity fields</b>.</td><td><code>proto/sentinel.proto</code></td></tr>
+  <tr><td>Auth</td><td>API keys <code>snt_&lt;8-hex key_id&gt;_&lt;43-char secret&gt;</code>; argon2id hashes; per-IP budget (20/min) before any hashing; 60s verified-principal cache; permissions <code>ingest:metrics</code>, <code>ingest:logs</code>, <code>ingest:telemetry</code>, <code>read:telemetry</code>.</td><td><code>crates/sentinel-auth/src/lib.rs</code></td></tr>
+  <tr><td>Host-log pipeline</td><td>notify/inotify tailer (resume offsets, rotation, new-file adoption) → parser registry (nginx combined, syslog) → noise filter (excluded IPs, health checks, static assets, bots; scanner-path flagging) → substring-pattern threat classifier (SQLi, XSS, traversal, command injection, brute force, scanners, sensitive files) → bounded batching → gRPC forward with re-queue.</td><td><code>src/log_scanner/</code>, <code>src/daemon/logs.rs</code></td></tr>
+  <tr><td>Host metrics</td><td>CPU/mem/disk/load/net via <code>sysinfo</code> every 30s; non-root friendly (all sources world-readable).</td><td><code>src/daemon/metrics.rs</code></td></tr>
+  <tr><td>Docker logs</td><td>Container discovery from <code>/var/lib/docker/containers/*/config.v2.json</code> (no docker CLI, no docker-group membership); JSON-envelope tailing with truncation reset; EOF-start so only new lines ship.</td><td><code>src/daemon/docker_logs.rs</code></td></tr>
+  <tr><td>App telemetry</td><td>Loopback beacon route (actix, <code>127.0.0.1:9100</code>): origin allowlist, 8KB body cap, per-IP rate limit, bot flagging, day-salted HMAC visitor hash, UA → coarse browser/OS families, envelope validation (30 events, 24 labels/measures, 200-char labels), bounded 10k buffer with drop-oldest, 30s forward cadence, hub-side dedupe on <code>(app, session, seq, idx)</code>.</td><td><code>src/daemon/beacon.rs</code>, <code>src/telemetry/</code>, <code>src/hub/grpc.rs</code></td></tr>
+  <tr><td>Hub HTTP side</td><td>Telemetry read API (<code>/api/v1/telemetry/apps|insights</code>, <code>/api/v1/hub/status</code>, <code>/health</code>) + self-contained dashboard; loopback-only bind (nginx terminates TLS); CSP + security headers; Basic-auth with a reader key as password.</td><td><code>src/hub/http.rs</code>, <code>src/hub/dashboard/</code></td></tr>
+  <tr><td>Storage</td><td>6 tables — <code>services</code>, <code>log_entries</code>, <code>system_metrics</code>, <code>agents</code>, <code>api_keys</code>, <code>telemetry_events</code>; CHECK constraints mirroring Rust validation; partial indexes; multi-row inserts; batched retention pruning (logs 90d, metrics 30d, telemetry 90d).</td><td><code>migrations/</code>, <code>src/db/</code></td></tr>
+  <tr><td>Security posture</td><td>Hub refuses public binds without TLS; daemon refuses plaintext keys to non-loopback/non-Tailscale; Tailscale (CGNAT) allowed with a warning; keys printed once, stored as hash + public <code>key_id</code>; hardened systemd units (syscall filters, no new privileges, read-only paths, resource caps).</td><td><code>src/config.rs</code>, <code>src/net.rs</code>, <code>deploy/</code></td></tr>
+  <tr><td>Privacy posture</td><td>Telemetry stores no IP and no UA: the address goes into a same-day HMAC salt (in-memory only, rotated at UTC midnight) and is dropped; hashes unlinkable across days. Log entries do carry PII (client IPs, raw lines) — retention is the security control.</td><td><code>src/telemetry/visitor.rs</code>, <code>src/daemon/beacon.rs</code></td></tr>
+</table>
+</section>
+
+<!-- ============================================================ -->
+<section id="how">
+<h2><span class="no">2</span>How it works technically</h2>
+<p class="lede">
+The single most important architectural rule: <b>the API key is the identity</b>. The wire
+protocol carries no identity fields; the hub reads <code>agent_id</code>/<code>hostname</code>
+from the authenticated key's database row. That is why you create one key per host, and why
+revoking a key cuts a host off within the cache TTL.
+</p>
+
+<h3>Data flow</h3>
+<div class="flow">
+  <div class="row">
+    <div class="node"><b>nginx access logs + auth.log</b><span>per-vhost <code>*-access.log</code>, system auth log</span></div>
+    <div class="node"><b>Docker container logs</b><span><code>/var/lib/docker/containers</code>, JSON envelopes</span></div>
+    <div class="node"><b>App beacons</b><span>page POSTs <code>/api/beacon</code> to its own nginx → daemon loopback route</span></div>
+  </div>
+  <div class="arrow">↓ tail (notify) · parse · filter · classify — all on the daemon</div>
+  <div class="row">
+    <div class="node"><b>Daemon</b><span>batch (100 lines / 1s / shutdown) · bounded buffers with drop-oldest · exponential-backoff connect (1s→60s)</span></div>
+  </div>
+  <div class="arrow">↓ gRPC over TLS (or loopback/Tailscale): SendLogs · SendMetrics · SendTelemetry, <code>x-api-key</code> on every call</div>
+  <div class="row">
+    <div class="node"><b>Hub</b><span>authorize (IP budget → format → cache → DB → argon2) → permission → validate shapes/bounds (never re-parse) → get_or_create services → multi-row INSERT</span></div>
+  </div>
+  <div class="arrow">↓</div>
+  <div class="row">
+    <div class="node"><b>Postgres</b><span><code>log_entries</code> · <code>system_metrics</code> · <code>telemetry_events</code> · <code>agents</code> · <code>api_keys</code> · <code>services</code></span></div>
+    <div class="node"><b>Retention</b><span>daily prune: logs 90d, metrics 30d, telemetry 90d</span></div>
+    <div class="node"><b>Read side</b><span>telemetry insights API + dashboard (loopback, nginx TLS); logs/metrics are psql-only today</span></div>
+  </div>
+</div>
+
+<h3>The daemon's log pipeline, stage by stage</h3>
+<ol>
+  <li><b>Tail</b> — <code>FileTailer</code> watches explicit files and directory globs with <code>notify</code>; reads existing content at start, follows appends from per-file byte offsets, adopts newly created files (after a stability wait), forgets rotated names. Events bridge from the sync notify thread through a bounded crossbeam channel into tokio.</li>
+  <li><b>Parse</b> — <code>ParserRegistry</code> picks by file name: <code>auth.log</code> → syslog parser (ISO-timestamp and classic <code>Mon day time</code> forms; SSH failed/accepted extraction), everything else → nginx combined parser (with optional <code>$host</code>/<code>$request_time</code> tail).</li>
+  <li><b>Filter</b> — noise rules in fixed order: excluded IPs → health-check paths → scanner-path flagging (<code>/wp-admin</code>, <code>/.env</code>, …) → static assets → known bot UAs. Noise is stored as a row with the raw line suppressed and a reason.</li>
+  <li><b>Classify</b> — a data-driven table of literal-substring rules (lowercased message+raw, path, UA) plus two heuristics (error-level lines mentioning "password"; 403/404 on admin-ish paths). Categories carry severity tiers; level and confidence derive from the matched set. High/Critical threats are stored as <code>level = security</code>.</li>
+  <li><b>Batch + forward</b> — <code>Scanner</code> flushes at 100 entries, every 1s, or on shutdown; a failed batch is re-queued and retried next tick. <code>GrpcSink</code> converts entries to <code>ParsedLogEntry</code> protos, resolving service identity locally to <em>names</em> (the hub owns the <code>services</code> rows).</li>
+</ol>
+
+<h3>The hub's ingestion path</h3>
+<ul>
+  <li><b>Authorize</b> — per-IP budget (governor, 20/min) before any hashing → key-format regex → 60s verified-principal cache → indexed <code>key_id</code> lookup → exactly one argon2 verify on miss. Failures are audit-logged; successes are not.</li>
+  <li><b>Validate</b> — shapes and bounds only (level/threat vocabularies, IP parse, path length, message truncation at 16KB on a char boundary, timestamp window: ≤5 min future, ≤30 days past). The hub never re-parses or re-classifies.</li>
+  <li><b>Store</b> — one multi-row INSERT per batch (14 binds per log entry); service rows resolved/created per request with an in-request cache; invalid lines are rejected individually and counted, never silently dropped.</li>
+  <li><b>Telemetry ingest</b> — the same envelope rules the daemon applied are re-checked hub-side (a daemon is trusted to relay, not to be correct); per-key app allowlist; dedupe via unique index + <code>ON CONFLICT DO NOTHING</code>; edge counters (accepted/refused/dropped) ride along and surface on the dashboard.</li>
+</ul>
+
+<h3>The telemetry privacy chain</h3>
+<pre><code>page ──POST /api/beacon──▶ nginx ──proxy──▶ daemon 127.0.0.1:9100
+  origin allowlist · body ≤ 8KB · ≤ 30 beacons/min per X-Real-IP
+  UA → {browser family, os family, bot flag}   ← the UA string dies here
+  visitor = HMAC-SHA256(day_salt, ip ‖ browser ‖ os ‖ app)[0..8 bytes] as 16 hex
+  IP → into the HMAC only, then dropped        ← the address dies here
+  event time = receive time − (batch t − event t), clamped [0, 6h]  ← page clock never trusted
+  ──buffer (10k, drop-oldest)──▶ SendTelemetry every 30s ──▶ hub re-validates ──▶ telemetry_events
+  dedupe: UNIQUE (app, session, seq, idx) WHERE seq IS NOT NULL</code></pre>
+<p>
+The day salt is 32 random bytes held only in daemon memory, replaced at UTC midnight — so
+"unique visitors per day" works, days cannot be linked by anyone (the author included), and
+a daemon restart mid-day can double-count a returning visitor (accepted, documented).
+</p>
+
+<h3>Deployment topology (placeholders for the real addresses)</h3>
+<ul>
+  <li><b>Hub</b> — 203.0.113.10: Postgres + gRPC on 50051 with TLS, dashboard behind nginx at <code>sentinel.example.com</code>.</li>
+  <li><b>Daemon</b> — 198.51.100.13 (the game server): tails nginx vhost logs + auth.log, relays the game's beacons, sends host metrics. Docker tailing optional via read-only ACLs.</li>
+  <li>Hardened systemd units both sides; keys in <code>/etc/sentinel</code> (key file, never config); certbot renewal requires a hub restart (certs are read at startup).</li>
+</ul>
+</section>
+
+<!-- ============================================================ -->
+<section id="exist">
+<h2><span class="no">3</span>What currently exists</h2>
+
+<div class="kgrid">
+  <div class="kpi"><b>313</b><span>tests passing — 285 unit + 28 integration (verified locally 2026-12-11; 4 tailer tests ignored on macOS, Postgres tests need <code>SENTINEL_TEST_DATABASE_URL</code>)</span></div>
+  <div class="kpi"><b>5</b><span>integration test files: beacon route, hub HTTP, proto round-trip, TLS handshake, Postgres telemetry</span></div>
+  <div class="kpi"><b>6</b><span>migrations-applied tables; schema consolidated into two migration files</span></div>
+  <div class="kpi"><b>4</b><span>docs: README, ARCHITECTURE, DEPLOY (7 sections), RUNBOOK (staged for the real two-server install) + telemetry client guide</span></div>
+</div>
+
+<h3>Code &amp; tooling</h3>
+<ul>
+  <li><b>Source</b> — ~13.5k lines: <code>src/hub</code> (grpc, auth, validate, retention, keys_cli, http, dashboard, telemetry_stats), <code>src/daemon</code> (mod loop, batcher, beacon, docker_logs, logs, metrics), <code>src/log_scanner</code> (tailer, parsers, filter, classifier, pipeline, scanner), <code>src/telemetry</code> (envelope, ua, visitor, app), <code>src/db</code> (pool, models, 6 repositories), plus <code>config.rs</code>, <code>error.rs</code>, <code>net.rs</code>, <code>wire.rs</code>, <code>setup.rs</code>.</li>
+  <li><b>Quality gates</b> — <code>cargo fmt --check</code>, <code>cargo clippy --all-targets -- -D warnings</code>, <code>cargo test</code> all pass on the current tree (re-verified 2026-12-11 after fixing a local protoc/abseil mismatch — an environment issue, not a code one). CI runs the same three on every PR and push to master.</li>
+  <li><b>Deploy assets</b> — systemd units for both roles (syscall filters, <code>ProtectSystem=strict</code>, memory/CPU/task caps, adm-group log access, Docker ACL read-only path, key-file env), <code>hub.env.example</code>, <code>config.example.yaml</code> with the example exclusions.</li>
+  <li><b>Docs</b> — README (quick start, TLS, layout), ARCHITECTURE (full walkthrough + "caveats that will actually bite you"), DEPLOY (build → hub → daemon → verify → ops → troubleshooting → telemetry §7), RUNBOOK (stage-by-stage for a hub and a game-server daemon), <code>docs/telemetry-client.md</code> (the page-side envelope contract).</li>
+  <li><b>History</b> — v1 removed at <code>d95cdc6</code>; v2 moved to repo root; two merged feature branches (app-telemetry, v2-root). Active development is recent and dense.</li>
+</ul>
+
+<h3>What is <em>not</em> there yet</h3>
+<ul>
+  <li>No alerting or notification path of any kind — threats are stored, nothing watches them.</li>
+  <li>No read API or dashboard for <code>log_entries</code>, <code>system_metrics</code> or agent liveness — that data is psql-only. The dashboard covers telemetry only.</li>
+  <li>No integration test touches the daemon's main loop, the Docker path, or the metrics send path.</li>
+  <li>No key rotation/expiry, no mTLS, no Prometheus endpoint, no config hot-reload.</li>
+</ul>
+</section>
+
+<!-- ============================================================ -->
+<section id="bugs">
+<h2><span class="no">4</span>What bugs may exist if not watched for</h2>
+<p class="lede">
+Two groups: <b>confirmed defects</b> found by reading the code today (with file:line), and
+<b>risk areas</b> — design fragilities that will bite if nobody watches them. Severity reflects
+data loss / silent failure, not difficulty.
+</p>
+
+<h3>Confirmed defects in the current code</h3>
+
+<div class="card bug hi">
+  <h4><span class="badge hi">High</span> Docker log lines are rejected by the hub — the whole Docker path is silently broken
+    <span class="ref">src/daemon/docker_logs.rs:202 · src/hub/grpc.rs:153 · src/hub/validate.rs:40</span></h4>
+  <p><code>parse_envelope</code> builds each line with <code>container: String::new()</code> ("filled by the caller") — but no caller ever fills it. The drain thread, the pump task and the batcher all carry the empty string, and the hub's <code>validate::container</code> requires 1..=64 chars, so <b>every Docker line is rejected</b> with only a debug-level log. The unused <code>parse_envelope_named</code> shim (docker_logs.rs:224) is the smoking gun: the wiring was lost. Nothing in the tests covers this path.</p>
+</div>
+
+<div class="card bug hi">
+  <h4><span class="badge hi">High</span> Shutdown flush sends the entire buffer in one request — &gt;1000 lines are lost wholesale
+    <span class="ref">src/daemon/mod.rs:209-217 · src/wire.rs:8 · src/hub/grpc.rs:325</span></h4>
+  <p>On SIGTERM the daemon calls <code>flush(client, batcher, usize::MAX)</code> — draining up to <code>log_buffer_max</code> (10,000) Docker lines into a single <code>SendLogs</code>. The hub rejects any request over <code>MAX_LINES_PER_REQUEST</code> (1000) with <code>invalid_argument</code> for the <em>whole</em> batch, so a restart with a full buffer throws away everything buffered. The periodic flush uses <code>log_batch_size</code> (100) and is fine; only the final flush is unchunked.</p>
+</div>
+
+<div class="card bug hi">
+  <h4><span class="badge hi">High</span> Retention prune is capped at 10,000 rows per pass for logs and metrics — tables can grow without bound
+    <span class="ref">src/db/repositories/log_entry_repo.rs:76-89 · src/db/repositories/system_metric_repo.rs:159-172</span></h4>
+  <p>Both prunes are a single <code>DELETE … LIMIT 10000</code> with no loop, run once per day. Telemetry pruning <em>does</em> loop (telemetry_repo.rs:73-93). Under real traffic (a busy vhost easily exceeds 10k expired rows/day) <code>log_entries</code> accumulates faster than retention removes it — the one unbounded-growth failure mode on the hub, ending in disk fill.</p>
+</div>
+
+<div class="card bug med">
+  <h4><span class="badge med">Med</span> The scanner's retry buffer is unbounded while the hub is down
+    <span class="ref">src/log_scanner/scanner.rs:157-180</span></h4>
+  <p>A failed batch is put back into a <code>Vec</code> that keeps growing as new lines arrive — there is no drop-oldest cap (the Docker batcher and the telemetry buffer both have one). With the hub unreachable for hours on a busy site, parsed entries (each holding its raw line) accumulate in memory against the unit's <code>MemoryMax=256M</code>. Drops are counted for Docker/telemetry but not for this path.</p>
+</div>
+
+<div class="card bug med">
+  <h4><span class="badge med">Med</span> Syslog timestamps infer the year from "now" — year-boundary lines are silently dropped
+    <span class="ref">src/log_scanner/parser/auth.rs:101-111 · src/hub/validate.rs:31,153-168</span></h4>
+  <p><code>parse_syslog_timestamp</code> uses <code>Utc::now().year()</code>. A <code>Dec 30</code> auth.log line read on <code>Jan 1</code> gets next year → a timestamp in the future → the hub rejects it (&gt;5 min skew) and the daemon never learns (the batch is still "accepted"). Long-running daemons crossing Dec 31 misdate every line. The fix is to pick the year that places the timestamp closest to now without being in the future.</p>
+</div>
+
+<div class="card bug med">
+  <h4><span class="badge med">Med</span> copytruncate rotation silently loses lines in the host tailer
+    <span class="ref">src/log_scanner/tailer/state.rs:122-153</span></h4>
+  <p>On a modify event the tailer seeks to the saved offset and reads forward. If logrotate truncates in place (<code>copytruncate</code>), the saved offset is past EOF: every read returns nothing and lines are lost until the file grows past the old offset. The Docker tailer handles truncation (size &lt; offset → reset, docker_logs.rs:156-160); the host tailer has no truncation or inode check at all.</p>
+</div>
+
+<div class="card bug med">
+  <h4><span class="badge med">Med</span> Notify events can be dropped under burst, and there is no periodic rescan
+    <span class="ref">src/log_scanner/tailer/mod.rs:119-132, 271-288</span></h4>
+  <p>The notify→tokio bridge uses a bounded channel (128) with <code>try_send</code>: on overflow events are dropped with a warn. Since lines are only read when a modify event arrives, a dropped event on a quiet file means those bytes are never read until the next write to that file. No periodic re-scan reconciles offsets against file sizes.</p>
+</div>
+
+<div class="card bug med">
+  <h4><span class="badge med">Med</span> One bad UTF-8 byte fails a whole file read; the position is never recorded
+    <span class="ref">src/log_scanner/tailer/state.rs:42-67</span></h4>
+  <p><code>read_existing_lines</code> uses <code>read_to_string</code>. A single invalid byte (binary junk in a log, a truncated multi-byte char at the read boundary) fails the entire read: the file is skipped with a warning, no offset is stored, and subsequent modify events find no position — lines are lost until a create event re-adopts the file. Lossy reads (<code>read_to_string_lossy</code>) would degrade gracefully.</p>
+</div>
+
+<div class="card bug med">
+  <h4><span class="badge med">Med</span> Docker discovery happens once at boot, despite the comment claiming a retry
+    <span class="ref">src/daemon/mod.rs:72-92</span></h4>
+  <p>The comment says "retry discovery on the next flush cycle if Docker wasn't ready at boot", but <code>tail_containers</code> is called exactly once; on failure it warns and container tailing never starts until the daemon restarts. Boot-order races (docker.service not ready, ACLs not applied) silently disable the feature.</p>
+</div>
+
+<div class="card bug med">
+  <h4><span class="badge med">Med</span> Partial batch acceptance is invisible to the daemon
+    <span class="ref">src/hub/grpc.rs:364-368, 397-401, 417-420</span></h4>
+  <p>The hub rejects invalid lines individually (counted, debug-logged) but returns <code>accepted: true</code> with <code>count</code> = accepted. The daemon retries only on transport error and never learns which lines were refused — malformed daemon output is dropped hub-side with no feedback loop. At default log level (info) even the debug line is invisible.</p>
+</div>
+
+<div class="card bug lo">
+  <h4><span class="badge lo">Low</span> Service-row resolution failures are swallowed
+    <span class="ref">src/hub/grpc.rs:348-357, 381-390</span></h4>
+  <p><code>get_or_create(...).ok()</code> caches <code>None</code> on a DB error; the entries still insert with <code>service_id NULL</code>, and the <code>None</code> is cached for the rest of the batch — silent loss of service linkage for that request.</p>
+</div>
+
+<div class="card bug lo">
+  <h4><span class="badge lo">Low</span> Trailing-line offset over-count skips the first byte of the next append
+    <span class="ref">src/log_scanner/tailer/state.rs:50-63</span></h4>
+  <p>Offsets advance by <code>line.len() + 1</code> even for a final line with no trailing newline. The next read seeks one byte past EOF and skips the first appended byte. Edge case, but it corrupts the first line after every partial-line read.</p>
+</div>
+
+<div class="card bug lo">
+  <h4><span class="badge lo">Low</span> Bad timestamps become "now" instead of being rejected
+    <span class="ref">src/hub/grpc.rs:116-120</span></h4>
+  <p><code>ts_from_ms</code> falls back to <code>Utc::now()</code> for out-of-range millisecond values, so garbage timestamps are stored as current time rather than rejected — it hides daemon bugs instead of surfacing them.</p>
+</div>
+
+<div class="card bug lo">
+  <h4><span class="badge lo">Low</span> Revocation takes up to 60s; the cache-invalidation doc overstates it
+    <span class="ref">crates/sentinel-auth/src/lib.rs · src/hub/keys_cli.rs:138-139</span></h4>
+  <p><code>hub-key revoke</code> runs in a separate process, so its <code>AuthService::invalidate</code> only touches its own cache — the running hub keeps serving a revoked key until its 60s TTL expires (documented in keys_cli and ARCHITECTURE, but auth.rs's doc comment claims the revoke path calls it, which it cannot).</p>
+</div>
+
+<div class="card bug lo">
+  <h4><span class="badge lo">Low</span> Per-IP budget is shared by every daemon behind one NAT, and auth failures spend it too
+    <span class="ref">crates/sentinel-auth/src/lib.rs · src/hub/grpc.rs:78-83</span></h4>
+  <p>20 requests/min per source IP, counting <em>every</em> request including failed auth. One daemon at defaults fits (~14/min); two daemons behind one NAT/proxy IP starve each other, and a brute-forcer can exhaust the budget for a legitimate daemon on the same IP. The hub's keyed limiter is also never pruned (<code>retain_recent</code> runs only on the beacon route) — slow memory growth with many distinct source IPs.</p>
+</div>
+
+<div class="card bug lo">
+  <h4><span class="badge lo">Low</span> One mutex serializes all daemon sends
+    <span class="ref">src/daemon/mod.rs:314, 369, 394, 405</span></h4>
+  <p><code>HubClient</code> holds a single <code>tokio::sync::Mutex</code> around the gRPC client; a slow or hung <code>SendLogs</code> blocks metrics and telemetry sends behind it for the duration of the call.</p>
+</div>
+
+<div class="card bug lo">
+  <h4><span class="badge lo">Low</span> Beacon route trusts <code>X-Real-IP</code> by default
+    <span class="ref">src/daemon/beacon.rs:154-161 · src/config.rs:349</span></h4>
+  <p>Any local process can reach <code>127.0.0.1:9100</code> directly and spoof the header, bypassing the per-IP rate limit and poisoning the visitor hash keying. Only matters when the route is reachable outside nginx; the bind guard (loopback/Tailscale only) limits the blast radius.</p>
+</div>
+
+<div class="card bug lo">
+  <h4><span class="badge lo">Low</span> Parser brittleness: a log_format change drops every line with only a warn
+    <span class="ref">src/log_scanner/pipeline.rs:195-201 · src/log_scanner/scanner.rs:142</span></h4>
+  <p>The nginx regex anchors at <code>$</code> with an optional host/request_time tail; any added field (upstream time, etc.) makes every line a <code>ParseError</code>. Parse failures are logged per line at warn and counted nowhere — a silent total-loss mode with no metric to alarm on.</p>
+</div>
+
+<div class="card bug lo">
+  <h4><span class="badge lo">Low</span> Dead code and v1 remnants
+    <span class="ref">src/db/repositories/system_metric_repo.rs:103-153 · agent_repo.rs · service_repo.rs · docker_logs.rs:224</span></h4>
+  <p><code>bucketed_series</code> and <code>latest</code> (metric chart queries, doc references a <code>MetricRange</code> enum that doesn't exist), <code>list_with_status</code> + <code>ONLINE_WINDOW_SECS</code> (agent liveness), <code>service_repo.list_all/delete/find_by_virtual_host</code>, and <code>parse_envelope_named</code> all have zero callers. The <code>agents</code> table is written on every metric but read by nothing — the dashboard's "Hub and daemons" panel shows telemetry-stats agents, not the table.</p>
+</div>
+
+<h3>Risk areas to watch (not bugs yet)</h3>
+<ul>
+  <li><b>macOS test gap</b> — the four tailer tests covering new-line detection, adoption, rotation and rotated-file ignoring are ignored on macOS (FSEvents flakiness). Rotation/adoption behaviour is only proven on Linux; the production daemon runs on Linux, but local dev gives false confidence.</li>
+  <li><b>No daemon-loop coverage</b> — nothing integration-tests <code>daemon::run</code>, the Docker pump, the metrics tick, or the shutdown flush. The three High defects above all live in that untested seam.</li>
+  <li><b>Postgres tests skipped in CI</b> — <code>tests/telemetry_pg.rs</code> only runs with <code>SENTINEL_TEST_DATABASE_URL</code>; schema/constraint regressions are untested on every PR.</li>
+  <li><b>Noise rows still cost rows</b> — every static asset and health check writes a <code>log_entries</code> row (raw line suppressed, but the row remains). Table growth tracks request count, not interesting-event count.</li>
+  <li><b>Classifier is substring-only</b> — false positives/negatives by design (e.g. <code>;cat </code> matches anywhere in text or path); every line lowercases message+raw (allocation per line). Fine at this scale; watch it as traffic grows.</li>
+  <li><b>Clock sync is load-bearing</b> — the hub rejects &gt;5 min future / &gt;30 days past. NTP must stay on both boxes or data silently vanishes at the edges.</li>
+  <li><b>Certs are read at startup</b> — every renewal needs a hub restart (certbot deploy-hook documented, easy to forget).</li>
+  <li><b>Single hub instance</b> — migrations run at every start; two hubs sharing a DB would race. Fine now, a constraint to remember before any "just run a second hub" idea.</li>
+  <li><b>agents/services/api_keys are never pruned</b> — small, but unbounded by design omission.</li>
+  <li><b>PII in log_entries</b> — client IPs and raw lines are stored; retention is the only control, and it's the one with the 10k-cap bug above.</li>
+</ul>
+</section>
+
+<!-- ============================================================ -->
+<section id="direction">
+<h2><span class="no">5</span>What direction it can go in</h2>
+<p class="lede">
+The skeleton is sound: one binary, one identity model, clean separation (daemon classifies,
+hub validates and stores, db persists). The directions below all extend what exists rather
+than replace it.
+</p>
+
+<div class="grid2">
+  <div class="card">
+    <h3 style="margin-top:0">Make it watch — alerting</h3>
+    <p>The product stores threats but never reacts. Hub-side rules over <code>log_entries</code>
+    (threat_level ≥ high, brute-force count per IP per window, 5xx rate per vhost, scanner-path
+    bursts) with one or two delivery channels (webhook, email, ntfy/Telegram) is the obvious
+    payoff feature. The data model already supports every rule; this is new hub code plus a
+    delivery trait.</p>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">Make it visible — read API + dashboard for security</h3>
+    <p>Logs, metrics and agent liveness are psql-only today. The hub already has an HTTP side,
+    an auth path and a dashboard; <code>bucketed_series</code>/<code>latest</code> and
+    <code>list_with_status</code> are written and waiting. Adding <code>/api/v1/logs</code>,
+    <code>/api/v1/metrics</code> and an agents panel turns the dashboard from a telemetry page
+    into the actual product surface.</p>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">Make it lossless — tailing and buffering hardening</h3>
+    <p>Truncation/inode detection, lossy UTF-8 reads, periodic offset rescan, chunked shutdown
+    flush, bounded scanner buffer with drop-oldest counters, Docker discovery retry. Every one
+    of these converts a silent-loss mode into a counted, observable one — the daemon's core
+    promise is "what happened on this box reaches the hub".</p>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">Make it observable — self-monitoring</h3>
+    <p>The telemetry path already ships edge counters (accepted/refused/dropped/buffer-dropped)
+    to the dashboard. Extend the same pattern to logs and metrics: parse-failure counts,
+    drop counts, send latencies, a Prometheus <code>/metrics</code> endpoint. A monitor that
+    can't report its own gaps is the main operational risk.</p>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">Make it operable — key lifecycle and hub ergonomics</h3>
+    <p>Key rotation and expiry (create-with-TTL, re-hash on rotate), optional mTLS, graceful
+    hub drain on shutdown, a <code>sentinel check</code> subcommand that validates config +
+    DB + cert + key in one shot. Small, and each removes a footgun from the runbook.</p>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0">Grow the telemetry side</h3>
+    <p>Per-app retention windows, CSV/JSON export from the insights API, sample-rate config for
+    high-traffic apps, and (deliberately) <em>not</em> persisting the day salt — the unlinkability
+    property is the product's privacy story and should survive every feature request.</p>
+  </div>
+</div>
+
+<h3>Longer horizon</h3>
+<ul>
+  <li><b>Classifier maturity</b> — a false-positive regression suite, faster matching (aho-corasick or compiled regexes instead of per-line substring scans), per-vhost rule tuning, and optionally learned baselines per service.</li>
+  <li><b>Docker via the socket API</b> — instead of file tailing + config.v2.json discovery, which would fix the naming bug at the root and handle container lifecycle (start/stop/rename) properly.</li>
+  <li><b>Multi-host scaling</b> — per-host retention config, per-key request budgets instead of per-IP, and a hub-side write path that stays one INSERT per batch (it already does).</li>
+  <li><b>Proto evolution</b> — <code>sentinel.v1</code> is young; additive field changes are safe now, but a versioning policy (and deprecation path) should be written down before the first breaking change.</li>
+</ul>
+</section>
+
+<!-- ============================================================ -->
+<section id="next">
+<h2><span class="no">6</span>What's important to build next and get right</h2>
+<p class="lede">
+Ordered by impact-per-effort. Items 1–4 are correctness (the system can silently lose data
+today); 5–6 are the product payoff; 7–8 are hygiene that keeps the rest trustworthy.
+</p>
+
+<ol>
+  <li><b>Fix the Docker container-name bug and add an end-to-end test.</b>
+    Fill <code>container</code> from <code>tailed.name</code> in the drain thread (or use the
+    existing <code>parse_envelope_named</code> shim), then add a test that runs a container log
+    file through <code>tail_containers</code> → batcher → <code>validate_log_line</code> and
+    asserts the line survives hub validation. This is the only shipped feature with zero
+    coverage, and it is currently 100% broken.</li>
+
+  <li><b>Chunk the shutdown flush and bound the scanner buffer.</b>
+    Flush the Docker batcher in <code>MAX_LINES_PER_REQUEST</code>-sized pieces on shutdown
+    (not <code>usize::MAX</code>), and give the scanner's retry buffer the same drop-oldest
+    semantics as <code>BoundedBatcher</code> with counted drops. Both are small changes that
+    remove two silent-loss modes at restart and during hub outages.</li>
+
+  <li><b>Loop the retention prunes and add a growth watchdog.</b>
+    Make <code>prune_log_entries</code> and <code>SystemMetricRepository::prune</code> loop
+    until a pass deletes fewer than the batch (copy the telemetry prune), and log table sizes
+    each cycle so disk growth is visible before it's an outage. Retention is the security
+    control for PII — it has to actually hold.</li>
+
+  <li><b>Harden the tailer.</b>
+    Truncation + inode detection (reset offset when size shrinks or the inode changes),
+    lossy UTF-8 reads, a periodic rescan that reconciles offsets against file sizes, and the
+    trailing-line offset fix. Then un-ignore the macOS tailer tests or replace FSEvents timing
+    with deterministic waits so rotation behaviour is tested everywhere.</li>
+
+  <li><b>Build alerting.</b>
+    Hub-side rules (threat level, brute-force windows, 5xx rates, scanner bursts) evaluated on
+    insert or on a short cycle, delivering to webhook + email at first. This is the first
+    feature that makes Sentinel <em>do</em> something instead of <em>record</em> something, and
+    the schema needs no changes for it.</li>
+
+  <li><b>Expose logs, metrics and agents over the read API.</b>
+    <code>/api/v1/logs</code> (filter by service/host/threat/level/time),
+    <code>/api/v1/metrics</code> (the ready-made <code>bucketed_series</code>),
+    <code>/api/v1/agents</code> (the ready-made <code>list_with_status</code>), and dashboard
+    panels for each. The dashboard becomes the security product instead of a telemetry page,
+    and psql stops being the only way to look at the data.</li>
+
+  <li><b>Fix syslog year inference and add a parse-failure metric.</b>
+    Choose the year that keeps the timestamp non-future and closest to now; count parse
+    failures per source and surface them (log at warn with a rate limit, or via the status
+    endpoint). Year-boundary loss and log_format drift are the two quiet ways the daemon stops
+    seeing data.</li>
+
+  <li><b>Clear the dead code and cover the daemon loop.</b>
+    Wire up or delete <code>bucketed_series</code>/<code>latest</code>/<code>list_with_status</code>/
+    <code>parse_envelope_named</code> and the unused service-repo methods; add an integration
+    test for <code>daemon::run</code> (fake sink, fake tailer) so the main loop, the Docker
+    pump and the shutdown path are exercised. The three High defects above all lived in
+    exactly this untested seam.</li>
+</ol>
+
+<div class="note">
+  <b>What "getting it right" means here:</b> the architecture, identity model and privacy
+  design are already better than most tools at this scale — the risk is not design, it's
+  silence. Every confirmed defect above fails the same way: data disappears with a debug log
+  or nothing at all. The through-line for the next phase is <b>make every loss counted,
+  every gap visible, and every threat actionable</b>.
+</div>
+</section>
+
+<footer>
+  Generated 2026-12-11 from the working tree at commit 4318412 (master). Build state verified
+  locally: <code>cargo fmt --check</code> clean, <code>cargo clippy --all-targets -- -D
+  warnings</code> clean, <code>cargo test</code> 313 passing / 0 failed (4 tailer tests ignored
+  on macOS; Postgres telemetry tests skipped without <code>SENTINEL_TEST_DATABASE_URL</code>).
+  File:line references are to the tree as it stands on this date.
+</footer>
+
+</div>
+</body>
+</html>

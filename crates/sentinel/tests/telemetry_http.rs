@@ -1,18 +1,21 @@
 //! The hub's read API and dashboard refuse callers without a valid key,
 //! before any database work (the pool here never connects).
 
+use std::sync::Arc;
+
 use actix_web::http::StatusCode;
 use actix_web::{App, test, web};
+use sentinel_auth::AuthService;
 
+use sentinel::db::repositories::api_key_repo::ApiKeyRepository;
 use sentinel::db::repositories::telemetry_repo::TelemetryRepository;
-use sentinel::hub::auth::AuthService;
 use sentinel::hub::http::{HttpState, configure};
 use sentinel::hub::telemetry_stats::TelemetryStats;
 
 fn state() -> web::Data<HttpState> {
     let pool = sqlx::PgPool::connect_lazy("postgresql://nobody@127.0.0.1:1/none").unwrap();
     web::Data::new(HttpState {
-        auth: AuthService::with_pool(pool.clone()),
+        auth: AuthService::new(Arc::new(ApiKeyRepository::new(pool.clone()))),
         telemetry: TelemetryRepository::new(pool),
         stats: TelemetryStats::new(),
     })

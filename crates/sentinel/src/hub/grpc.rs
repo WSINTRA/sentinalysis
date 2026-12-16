@@ -6,17 +6,19 @@
 //! identity from the message (there are no identity fields in the
 //! protocol).
 
+use std::sync::Arc;
+
 use chrono::{TimeZone, Utc};
 use tonic::{Request, Response, Status};
 
 use crate::db::models::InsertLogEntry;
 use crate::db::models::InsertService;
 use crate::db::repositories::agent_repo::AgentRepository;
+use crate::db::repositories::api_key_repo::ApiKeyRepository;
 use crate::db::repositories::log_entry_repo::LogEntryRepository;
 use crate::db::repositories::service_repo::ServiceRepository;
 use crate::db::repositories::system_metric_repo::{InsertSystemMetric, SystemMetricRepository};
 use crate::db::repositories::telemetry_repo::{InsertTelemetryEvent, TelemetryRepository};
-use crate::hub::auth::{AuthError, AuthService, Denied, Permission, Principal};
 use crate::hub::pb::ingest_server::Ingest;
 use crate::hub::pb::{
     Ack, LogLine, LogsRequest, MetricPoint, MetricsRequest, ParsedLogEntry, TelemetryEvent,
@@ -25,6 +27,7 @@ use crate::hub::pb::{
 use crate::hub::telemetry_stats::TelemetryStats;
 use crate::hub::validate;
 use crate::wire;
+use sentinel_auth::{AuthError, AuthService, Denied, Permission, Principal};
 
 /// The gRPC ingestion service. Cheap to clone; shares the auth cache.
 #[derive(Clone)]
@@ -43,7 +46,7 @@ impl IngestService {
     #[must_use]
     pub fn new(pool: sqlx::PgPool) -> Self {
         Self {
-            auth: AuthService::with_pool(pool.clone()),
+            auth: AuthService::new(Arc::new(ApiKeyRepository::new(pool.clone()))),
             agents: AgentRepository::new(pool.clone()),
             metrics: SystemMetricRepository::new(pool.clone()),
             logs: LogEntryRepository::new(pool.clone()),
@@ -96,10 +99,11 @@ impl IngestService {
     }
 }
 
-impl From<Denied> for Status {
-    fn from(denied: Denied) -> Self {
-        Self::permission_denied(denied.to_string())
-    }
+/// Maps a [`Denied`] to the gRPC status sent to the caller. A free
+/// function, not `From`: `Denied` now lives in `sentinel-auth`, so the
+/// orphan rule forbids the impl here.
+fn denied_status(denied: Denied) -> Status {
+    Status::permission_denied(denied.to_string())
 }
 
 /// Maps an [`AuthError`] to a gRPC status, logging failures for the audit trail.
@@ -320,8 +324,10 @@ impl Ingest for IngestService {
     ) -> Result<Response<Ack>, Status> {
         let principal = self.authorize(&request).await?;
 
-        principal.require(Permission::IngestMetrics)?;
-        let (agent_id, hostname) = principal.bound_agent()?;
+        principal
+            .require(Permission::IngestMetrics)
+            .map_err(denied_status)?;
+        let (agent_id, hostname) = principal.bound_agent().map_err(denied_status)?;
 
         let point = request
             .into_inner()
@@ -347,8 +353,10 @@ impl Ingest for IngestService {
     async fn send_logs(&self, request: Request<LogsRequest>) -> Result<Response<Ack>, Status> {
         let principal = self.authorize(&request).await?;
 
-        principal.require(Permission::IngestLogs)?;
-        let (_agent_id, hostname) = principal.bound_agent()?;
+        principal
+            .require(Permission::IngestLogs)
+            .map_err(denied_status)?;
+        let (_agent_id, hostname) = principal.bound_agent().map_err(denied_status)?;
 
         let req = request.into_inner();
         let total = req.lines.len() + req.parsed_lines.len();
@@ -463,7 +471,7 @@ impl Ingest for IngestService {
             Ok(agent_id) => agent_id,
             Err(denied) => {
                 self.stats.reject("permission", 1);
-                return Err(denied.into());
+                return Err(denied_status(denied));
             }
         };
 

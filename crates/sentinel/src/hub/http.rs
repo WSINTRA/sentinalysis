@@ -16,8 +16,8 @@ use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::Deserialize;
 
 use crate::db::repositories::telemetry_repo::TelemetryRepository;
-use crate::hub::auth::{AuthError, AuthService, Permission};
 use crate::hub::telemetry_stats::TelemetryStats;
+use sentinel_auth::{AuthError, AuthService, Permission};
 
 /// Longest window the insights endpoint serves.
 pub const MAX_DAYS: i64 = 366;
