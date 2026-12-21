@@ -1,7 +1,9 @@
-//! In-memory telemetry ingest counters for the hub's status panel.
+//! In-memory telemetry ingest counters.
 //!
 //! Reset on restart; nothing here is personal (agent ids are the operator's
-//! own names for their daemons).
+//! own names for their daemons). The hub's HTTP status endpoint is gone, so
+//! nothing reads these at present; they stay until a decision to persist
+//! them or remove them together with the wire's edge counters.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -44,7 +46,7 @@ fn is_reason(reason: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-/// What `/api/v1/hub/status` shows.
+/// A snapshot of the counters.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
     pub started_at: Option<DateTime<Utc>>,

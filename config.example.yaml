@@ -6,13 +6,6 @@ hub:
   retention_days: 90
   metrics_retention_days: 30
   telemetry_retention_days: 90   # app telemetry events; 0 disables pruning
-  # Telemetry read API + dashboard. Plain HTTP: loopback only (Tailscale
-  # warns); nginx terminates TLS in front (DEPLOY.md section 7).
-  http:
-    enabled: false
-    host: 127.0.0.1
-    port: 8080
-    public_url: https://sentinel.example.com
   # Serve TLS (PEM files, e.g. from certbot). Restart the hub after renewal.
   tls:
     enabled: false

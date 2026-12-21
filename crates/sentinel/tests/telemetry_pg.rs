@@ -1,24 +1,21 @@
 //! App telemetry against a real Postgres: gRPC ingest with the key's app
-//! allowlist, dedupe, insights, retention, and the read API with a reader
-//! key. Runs only when `SENTINEL_TEST_DATABASE_URL` names a disposable
-//! database (migrations are applied to it), e.g.
+//! allowlist, dedupe, insights and retention. Runs only when
+//! `SENTINEL_TEST_DATABASE_URL` names a disposable database (migrations
+//! are applied to it), e.g.
 //! `SENTINEL_TEST_DATABASE_URL=postgresql://localhost/sentinel_test`.
 
 use std::collections::HashMap;
 
-use actix_web::http::StatusCode;
-use actix_web::{App, test, web};
 use chrono::{Duration, Utc};
 use tonic::Request;
 
 use sentinel::db::repositories::api_key_repo::{ApiKeyRepository, InsertApiKey};
 use sentinel::db::repositories::telemetry_repo::{InsertTelemetryEvent, TelemetryRepository};
 use sentinel::hub::grpc::IngestService;
-use sentinel::hub::http::{HttpState, configure};
 use sentinel::hub::pb::ingest_server::Ingest;
 use sentinel::hub::pb::{TelemetryEvent, TelemetryRequest};
 use sentinel::hub::telemetry_stats::TelemetryStats;
-use sentinel_auth::{AuthService, generate_key, hash_key};
+use sentinel_auth::{generate_key, hash_key};
 
 async fn pool() -> Option<sqlx::PgPool> {
     let url = std::env::var("SENTINEL_TEST_DATABASE_URL").ok()?;
@@ -219,58 +216,4 @@ async fn test_retention_prunes_old_telemetry_only() {
         .await
         .unwrap();
     assert_eq!(left, 1);
-}
-
-#[actix_web::test]
-async fn test_read_api_with_reader_key() {
-    let Some(pool) = pool().await else {
-        eprintln!("SENTINEL_TEST_DATABASE_URL not set; skipping");
-        return;
-    };
-    let reader = key(&pool, &["read:telemetry"], None, &[]).await;
-    let ingest_only = key(&pool, &["ingest:telemetry"], Some("pg-agent"), &[]).await;
-    let state = web::Data::new(HttpState {
-        auth: AuthService::new(std::sync::Arc::new(ApiKeyRepository::new(pool.clone()))),
-        telemetry: TelemetryRepository::new(pool.clone()),
-        stats: TelemetryStats::new(),
-    });
-    let svc = test::init_service(App::new().configure(|c| configure(c, state.clone()))).await;
-    let get = |uri: &str, key: &str| {
-        test::TestRequest::get()
-            .uri(uri)
-            .insert_header(("x-api-key", key))
-            .peer_addr("198.51.100.7:4000".parse().unwrap())
-            .to_request()
-    };
-    let uri = "/api/v1/telemetry/insights?app=demo-game&days=7";
-    assert_eq!(
-        test::call_service(&svc, get(uri, &reader)).await.status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        test::call_service(&svc, get(uri, &ingest_only))
-            .await
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    let basic = format!(
-        "Basic {}",
-        base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            format!("me:{reader}")
-        )
-    );
-    let page = test::TestRequest::get()
-        .uri("/dashboard")
-        .insert_header(("authorization", basic.as_str()))
-        .peer_addr("198.51.100.7:4000".parse().unwrap())
-        .to_request();
-    let resp = test::call_service(&svc, page).await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(resp.headers().get("content-security-policy").is_some());
-    let bad = get("/api/v1/telemetry/insights?app=demo-game&days=999", &reader);
-    assert_eq!(
-        test::call_service(&svc, bad).await.status(),
-        StatusCode::BAD_REQUEST
-    );
 }

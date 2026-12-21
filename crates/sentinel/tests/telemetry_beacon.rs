@@ -267,7 +267,7 @@ async fn test_flush_sends_events_with_edge_counters_once() {
 #[actix_web::test]
 async fn test_flush_reports_refusals_when_no_event_waits() {
     // Every beacon refused (a misconfigured origin): the counters must still
-    // reach the hub, or the dashboard never shows the fault.
+    // reach the hub, or its counters never show the fault.
     let state = web::Data::new(BeaconState::new(&config()));
     let app = service!(state);
     let req = post(&start()).insert_header(("origin", "https://evil.example"));
@@ -345,5 +345,6 @@ async fn test_example_config_excludes_demo_game_logs_and_validates() {
     assert!(!beacon.enabled, "off unless asked for");
     beacon.enabled = true;
     assert!(beacon.validate().is_ok());
-    assert!(config.hub.http.validate_bind_security().is_ok());
+    assert!(config.hub.validate_bind_security().is_ok());
+    assert!(config.hub.validate_tls().is_ok());
 }

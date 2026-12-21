@@ -328,7 +328,7 @@ pub enum Flushed {
 
 /// Sends up to `batch_size` buffered events with the counters. With no
 /// event waiting it still sends the counters if any moved, so a site whose
-/// every beacon is refused (a wrong origin, say) shows on the dashboard.
+/// every beacon is refused (a wrong origin, say) is reported in the next batch.
 pub async fn flush_once(
     state: &BeaconState,
     sink: &impl TelemetrySink,
