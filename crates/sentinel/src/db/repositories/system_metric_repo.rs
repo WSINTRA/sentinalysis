@@ -1,6 +1,7 @@
 //! Repository for agent-reported system metrics.
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use sqlx::PgPool;
 
 use crate::error::SentinelError;
@@ -39,17 +40,35 @@ pub struct InsertSystemMetric {
     pub network_tx_bytes: i64,
 }
 
-/// A downsampled point for chart series.
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct BucketedMetric {
-    pub bucket: DateTime<Utc>,
-    pub cpu_usage_percent: f64,
-    pub memory_used_bytes: f64,
-    pub memory_total_bytes: f64,
-    pub load_avg_1m: f64,
-    pub load_avg_5m: f64,
+/// A downsampled point for the host charts: averages per bucket, and the
+/// network counters as bytes per second over the samples in the bucket
+/// (`None` when the bucket holds a single sample).
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct MetricSeriesPoint {
+    pub at: DateTime<Utc>,
+    pub cpu_percent: f64,
+    pub mem_used_bytes: f64,
+    pub mem_total_bytes: f64,
     pub disk_used_bytes: f64,
     pub disk_total_bytes: f64,
+    pub load_1m: f64,
+    pub load_5m: f64,
+    pub net_rx_bytes_per_s: Option<f64>,
+    pub net_tx_bytes_per_s: Option<f64>,
+}
+
+/// The newest metric point of one host ("current" dashboard cards).
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct LatestMetric {
+    pub host: String,
+    pub timestamp: DateTime<Utc>,
+    pub cpu_usage_percent: f64,
+    pub memory_used_bytes: i64,
+    pub memory_total_bytes: i64,
+    pub disk_used_bytes: i64,
+    pub disk_total_bytes: i64,
+    pub load_avg_1m: f64,
+    pub load_avg_5m: f64,
 }
 
 #[derive(Clone)]
@@ -91,65 +110,72 @@ impl SystemMetricRepository {
         Ok(())
     }
 
-    /// Downsampled series for charts: buckets by `date_trunc(bucket)`,
-    /// averaged, newest last, optionally filtered by reporting host. The
-    /// bucket string comes from the `MetricRange` allowlist enum — never
-    /// user input — but is still bound as a parameter for the dynamic
-    /// bucketed with fixed-width buckets (epoch flooring), so any bucket
-    /// width works — `date_trunc` would reject widths like `5 minutes`.
+    /// Downsampled series for one host over `[from, to)`: averages per
+    /// `bucket_seconds` bucket (epoch-floored, so any width works), oldest
+    /// first. Network counters are cumulative totals, so each bucket reports
+    /// the rate in bytes per second between its first and last sample
+    /// (clamped at zero when a counter reset), and `None` for a bucket with
+    /// a single sample.
     ///
     /// # Errors
     /// Database failure.
-    pub async fn bucketed_series(
+    pub async fn series(
         &self,
-        interval: &str,
+        host: &str,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
         bucket_seconds: i64,
-        max_rows: i64,
-        host: Option<&str>,
-    ) -> Result<Vec<BucketedMetric>, SentinelError> {
-        let rows = sqlx::query_as::<_, BucketedMetric>(
-            r"SELECT to_timestamp(
-                       FLOOR(EXTRACT(EPOCH FROM timestamp) / $1) * $1
-                   ) AS bucket,
-                     AVG(cpu_usage_percent)::float8 AS cpu_usage_percent,
-                     AVG(memory_used_bytes)::float8 AS memory_used_bytes,
-                     AVG(memory_total_bytes)::float8 AS memory_total_bytes,
-                     AVG(load_avg_1m)::float8 AS load_avg_1m,
-                     AVG(load_avg_5m)::float8 AS load_avg_5m,
-                     AVG(disk_used_bytes)::float8 AS disk_used_bytes,
-                     AVG(disk_total_bytes)::float8 AS disk_total_bytes
-              FROM system_metrics
-              WHERE timestamp > NOW() - $2::interval
-                AND ($3::text IS NULL OR host = $3)
-              GROUP BY bucket
-              ORDER BY bucket
-              LIMIT $4",
+    ) -> Result<Vec<MetricSeriesPoint>, SentinelError> {
+        let rows = sqlx::query_as::<_, MetricSeriesPoint>(
+            r"SELECT to_timestamp(FLOOR(EXTRACT(EPOCH FROM timestamp) / $1::float8) * $1::float8)
+                        AS at,
+                      AVG(cpu_usage_percent)::float8 AS cpu_percent,
+                      AVG(memory_used_bytes)::float8 AS mem_used_bytes,
+                      AVG(memory_total_bytes)::float8 AS mem_total_bytes,
+                      AVG(disk_used_bytes)::float8 AS disk_used_bytes,
+                      AVG(disk_total_bytes)::float8 AS disk_total_bytes,
+                      AVG(load_avg_1m)::float8 AS load_1m,
+                      AVG(load_avg_5m)::float8 AS load_5m,
+                      CASE WHEN MAX(timestamp) > MIN(timestamp) THEN
+                          GREATEST(MAX(network_rx_bytes) - MIN(network_rx_bytes), 0)::float8
+                          / EXTRACT(EPOCH FROM (MAX(timestamp) - MIN(timestamp)))::float8
+                      END AS net_rx_bytes_per_s,
+                      CASE WHEN MAX(timestamp) > MIN(timestamp) THEN
+                          GREATEST(MAX(network_tx_bytes) - MIN(network_tx_bytes), 0)::float8
+                          / EXTRACT(EPOCH FROM (MAX(timestamp) - MIN(timestamp)))::float8
+                      END AS net_tx_bytes_per_s
+               FROM system_metrics
+               WHERE host = $2 AND timestamp >= $3 AND timestamp < $4
+               GROUP BY 1
+               ORDER BY 1
+               LIMIT 400",
         )
         .bind(bucket_seconds)
-        .bind(interval)
         .bind(host)
-        .bind(max_rows)
+        .bind(from)
+        .bind(to)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
     }
 
-    /// The most recent metric point (for "current" dashboard cards).
+    /// The newest metric point of every host that has reported.
     ///
     /// # Errors
     /// Database failure.
-    pub async fn latest(&self) -> Result<Option<SystemMetricRow>, SentinelError> {
-        let row = sqlx::query_as::<_, SystemMetricRow>(
-            r"SELECT id, timestamp, cpu_usage_percent, memory_used_bytes, memory_total_bytes,
-                      disk_used_bytes, disk_total_bytes, load_avg_1m, load_avg_5m,
-                      network_rx_bytes, network_tx_bytes
+    pub async fn latest_per_host(&self) -> Result<Vec<LatestMetric>, SentinelError> {
+        let rows = sqlx::query_as::<_, LatestMetric>(
+            r"SELECT DISTINCT ON (host)
+                      host, timestamp, cpu_usage_percent, memory_used_bytes,
+                      memory_total_bytes, disk_used_bytes, disk_total_bytes,
+                      load_avg_1m, load_avg_5m
                FROM system_metrics
-               ORDER BY timestamp DESC
-               LIMIT 1",
+               WHERE host IS NOT NULL
+               ORDER BY host, timestamp DESC",
         )
-        .fetch_optional(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
-        Ok(row)
+        Ok(rows)
     }
 
     /// Deletes every metric older than the retention window, in batches of

@@ -58,6 +58,24 @@ impl AgentRepository {
         Ok(())
     }
 
+    /// Agent ids that stored telemetry events since `since`. The read
+    /// service uses it as "this daemon is relaying telemetry right now":
+    /// the hub's edge counters live only in the hub process.
+    ///
+    /// # Errors
+    /// Database failure.
+    pub async fn telemetry_active_agents(
+        &self,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<String>, SentinelError> {
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT agent_id FROM telemetry_events WHERE timestamp >= $1",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Lists agents with an online flag: `last_seen_at` within
     /// `online_window_secs` (90s = 3 missed 30s metric cycles).
     ///
