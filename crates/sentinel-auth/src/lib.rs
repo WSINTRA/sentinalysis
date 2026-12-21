@@ -115,8 +115,11 @@ pub enum Permission {
     IngestLogs,
     /// Relay app telemetry (only for the apps on the key row).
     IngestTelemetry,
-    /// Read telemetry insights and the dashboard.
+    /// Read app telemetry insights, scoped to the apps on the key row.
     ReadTelemetry,
+    /// Read operational data: logs, host metrics and agents (the
+    /// dashboard's hosts, logs and security sections).
+    ReadOps,
 }
 
 impl Permission {
@@ -128,6 +131,7 @@ impl Permission {
             Self::IngestLogs => "ingest:logs",
             Self::IngestTelemetry => "ingest:telemetry",
             Self::ReadTelemetry => "read:telemetry",
+            Self::ReadOps => "read:ops",
         }
     }
 
@@ -138,6 +142,7 @@ impl Permission {
             "ingest:logs" => Some(Self::IngestLogs),
             "ingest:telemetry" => Some(Self::IngestTelemetry),
             "read:telemetry" => Some(Self::ReadTelemetry),
+            "read:ops" => Some(Self::ReadOps),
             _ => None,
         }
     }
@@ -239,6 +244,22 @@ impl Principal {
     #[must_use]
     pub fn read_apps(&self) -> &[String] {
         &self.telemetry_apps
+    }
+
+    /// The read permissions this key holds, as their wire strings, in a
+    /// stable order (`read:telemetry`, then `read:ops`). The read API's
+    /// status endpoint reports these so a client knows which sections the
+    /// key may open.
+    #[must_use]
+    pub fn read_permissions(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.permissions.contains(&Permission::ReadTelemetry) {
+            out.push(Permission::ReadTelemetry.as_str());
+        }
+        if self.permissions.contains(&Permission::ReadOps) {
+            out.push(Permission::ReadOps.as_str());
+        }
+        out
     }
 }
 
@@ -547,10 +568,28 @@ mod tests {
             Permission::IngestLogs,
             Permission::IngestTelemetry,
             Permission::ReadTelemetry,
+            Permission::ReadOps,
         ] {
             assert_eq!(Permission::parse(p.as_str()), Some(p));
         }
         assert_eq!(Permission::parse("bogus"), None);
+        assert_eq!(Permission::ReadOps.as_str(), "read:ops");
+    }
+
+    #[test]
+    fn principal_read_permissions_lists_only_read_grants_in_order() {
+        let mut principal = Principal {
+            key_id: "a1b2c3d4".into(),
+            permissions: HashSet::from([Permission::IngestLogs]),
+            agent_id: None,
+            hostname: None,
+            telemetry_apps: Vec::new(),
+        };
+        assert!(principal.read_permissions().is_empty());
+        principal.permissions.insert(Permission::ReadOps);
+        assert_eq!(principal.read_permissions(), ["read:ops"]);
+        principal.permissions.insert(Permission::ReadTelemetry);
+        assert_eq!(principal.read_permissions(), ["read:telemetry", "read:ops"]);
     }
 
     #[test]
