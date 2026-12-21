@@ -6,7 +6,7 @@
 # See DEPLOY.md section 8.
 
 [Unit]
-Description=Sentinel telemetry read service
+Description=Sentinel dashboard read service (sentiread)
 After=network-online.target postgresql.service
 Wants=network-online.target
 
