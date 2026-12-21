@@ -36,7 +36,7 @@ RestrictSUIDSGID=true
 RestrictNamespaces=true
 SystemCallFilter=@system-service
 SystemCallArchitectures=native
-# The hub speaks TCP (gRPC, HTTP, Postgres); nothing else.
+# The hub speaks TCP (gRPC, Postgres); nothing else.
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 AmbientCapabilities=

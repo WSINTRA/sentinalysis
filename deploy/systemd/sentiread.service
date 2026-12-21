@@ -1,4 +1,4 @@
-# Sentinel read service: per-app telemetry read API (state lives in Postgres).
+# Sentinel read service: the dashboard API (state lives in Postgres; read-only role).
 # Install: cp to /etc/systemd/system/, then
 #   systemctl daemon-reload && systemctl enable --now sentiread
 # Requires /etc/sentinel/sentiread.env (DATABASE_URL — use the read-only role)

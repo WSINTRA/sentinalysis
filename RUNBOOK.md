@@ -56,13 +56,22 @@ Optionally, run the checks first (the same ones run before each commit):
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-Install it on this machine, and copy it to the game server:
+Install the hub binary (`sentinel`) and the read service (`sentiread`) on
+this machine, and copy `sentinel` to the game server:
 
 ```bash
 sudo install -m 0755 target/release/sentinel /usr/local/bin/sentinel
+sudo install -m 0755 target/release/sentiread /usr/local/bin/sentiread
 scp target/release/sentinel <you>@198.51.100.13:/tmp/sentinel
 # then on 198.51.100.13:
 sudo install -m 0755 /tmp/sentinel /usr/local/bin/sentinel
+```
+
+Build the dashboard on any machine with Node 24 or newer (it is static
+files, not a server binary):
+
+```bash
+cd web && npm ci && npm run build      # produces web/dist
 ```
 
 On **both** servers, create the service user and config folder
@@ -79,15 +88,20 @@ unit.
 ## Stage 2. Hub (203.0.113.10)
 
 1. **Postgres**: create the role and database ([§2.1](DEPLOY.md#21-postgres)).
+   Then create the read-only role `sentiread` connects with, including its
+   grants and statement timeout ([§8.1](DEPLOY.md#81-read-only-role)).
 2. **Environment**: `/etc/sentinel/hub.env` from `deploy/hub.env.example`
-   with the real `DATABASE_URL` ([§2.2](DEPLOY.md#22-environment-and-config)).
+   with the real `DATABASE_URL` ([§2.2](DEPLOY.md#22-environment-and-config)),
+   and `/etc/sentinel/sentiread.env` from `deploy/sentiread.env.example`
+   pointing at the `sentinel_read` role.
 3. **Certificate**: nginx already owns port 80 on this server, so use
    `sudo certbot certonly --nginx -d sentinel.example.com`, then
    the deploy hook from [§2.4](DEPLOY.md#24-tls-certificate) with
    `D=/etc/letsencrypt/live/sentinel.example.com`. Run the hook once
    by hand to put the files in place.
 4. **Config** `/etc/sentinel/hub.yaml`. This is option A of
-   [§7.2](DEPLOY.md#72-hub-dns-tls-http), the hub serving TLS itself:
+   [§7.2](DEPLOY.md#72-hub-dns-tls-http), the hub serving TLS itself (the hub
+   has no HTTP side, so there is no `http:` block):
 
    ```yaml
    hub:
@@ -101,39 +115,37 @@ unit.
        enabled: true
        cert: /etc/sentinel/tls/fullchain.pem
        key: /etc/sentinel/tls/privkey.pem
-     http:
-       enabled: true
-       host: 127.0.0.1
-       port: 8080
-       public_url: https://sentinel.example.com
    ```
-
 5. **Firewall**: open gRPC to the game server only:
    `sudo ufw allow from 198.51.100.13 to any port 50051 proto tcp`.
-6. **nginx** for the dashboard: the two `server` blocks in
-   [§7.2](DEPLOY.md#72-hub-dns-tls-http) ("HTTP (read API and dashboard)").
-   Then `sudo nginx -t && sudo systemctl reload nginx`.
-7. **Start**:
+6. **Dashboard files and nginx**: put the built `web/dist` at
+   `/opt/sentinel/web`, and add the two `server` blocks from
+   [§7.2](DEPLOY.md#72-hub-dns-tls-http) (static files plus `/api/` proxied
+   to `127.0.0.1:8081`). Then `sudo nginx -t && sudo systemctl reload nginx`.
+7. **Start** the hub and the read service:
 
    ```bash
    sudo cp deploy/systemd/sentinel-hub.service /etc/systemd/system/
+   sudo cp deploy/systemd/sentiread.service /etc/systemd/system/
    sudo systemctl daemon-reload
-   sudo systemctl enable --now sentinel-hub
-   journalctl -u sentinel-hub -f
+   sudo systemctl enable --now sentinel-hub sentiread
+   journalctl -u sentinel-hub -u sentiread -f
    ```
 
    Look for `hub listening grpc=0.0.0.0:50051 tls=true` and
-   `hub HTTP listening http=127.0.0.1:8080`.
+   `sentiread HTTP listening` (on `127.0.0.1:8081`).
 8. **Keys** ([§7.3](DEPLOY.md#73-keys)). Each key is printed once, so save it
    as soon as it appears:
 
    ```bash
    H='set -a; . /etc/sentinel/hub.env;'
    sudo -u sentinel bash -c "$H sentinel hub-key create web-01 --hostname 198.51.100.13 --telemetry-app demo-game"
-   sudo -u sentinel bash -c "$H sentinel hub-key create-reader dashboard"
+   sudo -u sentinel bash -c "$H sentinel hub-key create-reader dashboard --telemetry-app demo-game --ops"
    ```
 
-   The first is the daemon's key; the second is your dashboard password.
+   The first is the daemon's key; the second unlocks the dashboard
+   (`--ops` opens the hosts, logs and security sections; `--telemetry-app`
+   lists the apps it may read).
 
 Check: `curl -s https://sentinel.example.com/api/v1/health` gives
 `{"status":"ok"}`.
@@ -167,8 +179,8 @@ Check: `curl -s https://sentinel.example.com/api/v1/health` gives
    `containers: []` and drop `/var/lib/docker/containers` from
    `ReadOnlyPaths` in the unit first ([§3.2](DEPLOY.md#32-key-and-config)).
 
-Check: within a minute the dashboard's "Hub and daemons" panel lists
-`web-01`.
+Check: within a minute the dashboard's Hosts page lists the daemon
+(`198.51.100.13`) as online.
 
 ## Stage 4. nginx on the game server
 
@@ -185,11 +197,10 @@ Check: within a minute the dashboard's "Hub and daemons" panel lists
 Use the `curl` beacon in [§7.5](DEPLOY.md#75-verify). Expect:
 
 - `204` from `https://game.example.com/api/beacon`, and within 30 s the event in
-  the insights API and on the dashboard
-  (`https://sentinel.example.com/dashboard`; any user name, and the
-  reader key as the password).
-- `403` for a wrong `Origin`. That refusal shows on the dashboard's edge
-  counters within 30 s, even when nothing else is being sent.
+  the insights API and on the dashboard (`https://sentinel.example.com`;
+  unlock with the reader key, then open App telemetry → `demo-game`).
+- `403` for a wrong `Origin` (a refused beacon is counted on the daemon and
+  shown in its journal, not on the dashboard).
 
 The `deploycheck` session from this test shows up in the counts; it is one
 fake visit.
@@ -211,14 +222,20 @@ Within a minute of the deploy, a real visit appears on the dashboard.
 To switch it off again: `STATS = false` and deploy. Players can also turn it
 off themselves from the menu, with Global Privacy Control, or with `?stats=0`.
 
-## Stage 7. Read service (optional)
+## Stage 7. Read service (installed in stage 2)
 
-Only when you want the independent, per-app-scoped read path (DEPLOY.md
-section 8): create the `sentinel_read` role, install `sentiread` with
-`/etc/sentinel/sentiread.env` pointing at it, proxy nginx to
-`127.0.0.1:8081`, and issue scoped reader keys
-(`hub-key create-reader <name> --telemetry-app <app>`). The hub's own
-dashboard and read API are unaffected and can stay as they are.
+`sentiread` is the dashboard's API (DEPLOY.md section 8): it was installed
+and proxied in stage 2, and every key it serves is scoped by its key row.
+For a client or tool that should see only its own app's telemetry, issue a
+key with `--telemetry-app` and no `--ops`:
+
+```bash
+sudo -u sentinel bash -c 'set -a; . /etc/sentinel/hub.env; \
+  sentinel hub-key create-reader client-acme --telemetry-app acme-game'
+```
+
+That key can read `/api/v1/telemetry/apps` and `/insights` for `acme-game`
+only; the operational routes (hosts, logs, metrics, security) stay `403`.
 
 ## Updating later
 

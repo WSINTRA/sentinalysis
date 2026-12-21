@@ -150,7 +150,7 @@ What exists now is one deployable binary with two roles and one key tool.
 </p>
 
 <div class="kgrid">
-  <div class="kpi"><b>Hub</b><span>passive gRPC ingestion server: API-key auth, validation, Postgres storage, daily retention, optional telemetry read API + dashboard</span></div>
+  <div class="kpi"><b>Hub</b><span>passive gRPC ingestion server: API-key auth, validation, Postgres storage, daily retention. No HTTP side.</span></div>
   <div class="kpi"><b>Daemon</b><span>stateless forwarder per monitored server: host logs, system metrics, Docker logs, app-telemetry beacon route. No local database.</span></div>
   <div class="kpi"><b>hub-key</b><span>CLI for agent keys and reader keys: create, create-reader, allow-telemetry, list, revoke</span></div>
   <div class="kpi"><b>Telemetry</b><span>anonymous app beacons relayed by the daemon: same-day visitor hash, UA reduced to families, IP/UA dropped at the edge</span></div>
@@ -160,12 +160,13 @@ What exists now is one deployable binary with two roles and one key tool.
 <table>
   <tr><th>Area</th><th>What was built</th><th>Where</th></tr>
   <tr><td>gRPC contract</td><td>3 RPCs — <code>SendMetrics</code>, <code>SendLogs</code>, <code>SendTelemetry</code>; proto3, codegen via <code>build.rs</code> into <code>hub::pb</code>. Deliberately carries <b>no identity fields</b>.</td><td><code>proto/sentinel.proto</code></td></tr>
-  <tr><td>Auth</td><td>API keys <code>snt_&lt;8-hex key_id&gt;_&lt;43-char secret&gt;</code>; argon2id hashes; per-IP budget (20/min) before any hashing; 60s verified-principal cache; permissions <code>ingest:metrics</code>, <code>ingest:logs</code>, <code>ingest:telemetry</code>, <code>read:telemetry</code>.</td><td><code>crates/sentinel-auth/src/lib.rs</code></td></tr>
+  <tr><td>Auth</td><td>API keys <code>snt_&lt;8-hex key_id&gt;_&lt;43-char secret&gt;</code>; argon2id hashes; per-IP budget (20/min) before any hashing; 60s verified-principal cache; permissions <code>ingest:metrics</code>, <code>ingest:logs</code>, <code>ingest:telemetry</code>, <code>read:telemetry</code>, <code>read:ops</code>.</td><td><code>crates/sentinel-auth/src/lib.rs</code></td></tr>
   <tr><td>Host-log pipeline</td><td>notify/inotify tailer (resume offsets, rotation, new-file adoption) → parser registry (nginx combined, syslog) → noise filter (excluded IPs, health checks, static assets, bots; scanner-path flagging) → substring-pattern threat classifier (SQLi, XSS, traversal, command injection, brute force, scanners, sensitive files) → bounded batching → gRPC forward with re-queue.</td><td><code>src/log_scanner/</code>, <code>src/daemon/logs.rs</code></td></tr>
   <tr><td>Host metrics</td><td>CPU/mem/disk/load/net via <code>sysinfo</code> every 30s; non-root friendly (all sources world-readable).</td><td><code>src/daemon/metrics.rs</code></td></tr>
   <tr><td>Docker logs</td><td>Container discovery from <code>/var/lib/docker/containers/*/config.v2.json</code> (no docker CLI, no docker-group membership); JSON-envelope tailing with truncation reset; EOF-start so only new lines ship.</td><td><code>src/daemon/docker_logs.rs</code></td></tr>
   <tr><td>App telemetry</td><td>Loopback beacon route (actix, <code>127.0.0.1:9100</code>): origin allowlist, 8KB body cap, per-IP rate limit, bot flagging, day-salted HMAC visitor hash, UA → coarse browser/OS families, envelope validation (30 events, 24 labels/measures, 200-char labels), bounded 10k buffer with drop-oldest, 30s forward cadence, hub-side dedupe on <code>(app, session, seq, idx)</code>.</td><td><code>src/daemon/beacon.rs</code>, <code>src/telemetry/</code>, <code>src/hub/grpc.rs</code></td></tr>
-  <tr><td>Hub HTTP side</td><td>Telemetry read API (<code>/api/v1/telemetry/apps|insights</code>, <code>/api/v1/hub/status</code>, <code>/health</code>) + self-contained dashboard; loopback-only bind (nginx terminates TLS); CSP + security headers; Basic-auth with a reader key as password.</td><td><code>src/hub/http.rs</code>, <code>src/hub/dashboard/</code></td></tr>
+  <tr><td>Read side</td><td><code>sentiread</code>: dashboard API over a read-only DB role — telemetry insights (per-app key scoping) and operational data (hosts and metrics, nginx and Docker logs, security events, cursor-paginated log browser); <code>read:telemetry</code> / <code>read:ops</code>; loopback-only bind behind nginx, CSP + security headers.</td><td><code>crates/sentiread/src/</code></td></tr>
+  <tr><td>Dashboard</td><td><code>web/</code>: Vite + React + TypeScript + Mantine + TanStack Query/Router; unlock screen with the reader key in session storage (<code>X-API-KEY</code> header); hosts, metrics charts, nginx vhosts, Docker containers, security, app telemetry; static files served by nginx, <code>/api/</code> proxied to <code>sentiread</code>.</td><td><code>web/</code></td></tr>
   <tr><td>Storage</td><td>6 tables — <code>services</code>, <code>log_entries</code>, <code>system_metrics</code>, <code>agents</code>, <code>api_keys</code>, <code>telemetry_events</code>; CHECK constraints mirroring Rust validation; partial indexes; multi-row inserts; batched retention pruning (logs 90d, metrics 30d, telemetry 90d).</td><td><code>migrations/</code>, <code>src/db/</code></td></tr>
   <tr><td>Security posture</td><td>Hub refuses public binds without TLS; daemon refuses plaintext keys to non-loopback/non-Tailscale; Tailscale (CGNAT) allowed with a warning; keys printed once, stored as hash + public <code>key_id</code>; hardened systemd units (syscall filters, no new privileges, read-only paths, resource caps).</td><td><code>src/config.rs</code>, <code>src/net.rs</code>, <code>deploy/</code></td></tr>
   <tr><td>Privacy posture</td><td>Telemetry stores no IP and no UA: the address goes into a same-day HMAC salt (in-memory only, rotated at UTC midnight) and is dropped; hashes unlinkable across days. Log entries do carry PII (client IPs, raw lines) — retention is the security control.</td><td><code>src/telemetry/visitor.rs</code>, <code>src/daemon/beacon.rs</code></td></tr>
@@ -201,7 +202,7 @@ revoking a key cuts a host off within the cache TTL.
   <div class="row">
     <div class="node"><b>Postgres</b><span><code>log_entries</code> · <code>system_metrics</code> · <code>telemetry_events</code> · <code>agents</code> · <code>api_keys</code> · <code>services</code></span></div>
     <div class="node"><b>Retention</b><span>daily prune: logs 90d, metrics 30d, telemetry 90d</span></div>
-    <div class="node"><b>Read side</b><span>telemetry insights API + dashboard (loopback, nginx TLS); logs/metrics are psql-only today</span></div>
+    <div class="node"><b>Read side</b><span><code>sentiread</code> (loopback, read-only role) + <code>web/</code> dashboard behind nginx; per-key scoping</span></div>
   </div>
 </div>
 
@@ -219,7 +220,7 @@ revoking a key cuts a host off within the cache TTL.
   <li><b>Authorize</b> — per-IP budget (governor, 20/min) before any hashing → key-format regex → 60s verified-principal cache → indexed <code>key_id</code> lookup → exactly one argon2 verify on miss. Failures are audit-logged; successes are not.</li>
   <li><b>Validate</b> — shapes and bounds only (level/threat vocabularies, IP parse, path length, message truncation at 16KB on a char boundary, timestamp window: ≤5 min future, ≤30 days past). The hub never re-parses or re-classifies.</li>
   <li><b>Store</b> — one multi-row INSERT per batch (14 binds per log entry); service rows resolved/created per request with an in-request cache; invalid lines are rejected individually and counted, never silently dropped.</li>
-  <li><b>Telemetry ingest</b> — the same envelope rules the daemon applied are re-checked hub-side (a daemon is trusted to relay, not to be correct); per-key app allowlist; dedupe via unique index + <code>ON CONFLICT DO NOTHING</code>; edge counters (accepted/refused/dropped) ride along and surface on the dashboard.</li>
+  <li><b>Telemetry ingest</b> — the same envelope rules the daemon applied are re-checked hub-side (a daemon is trusted to relay, not to be correct); per-key app allowlist; dedupe via unique index + <code>ON CONFLICT DO NOTHING</code>; edge counters (accepted/refused/dropped) ride along and are counted in the hub process.</li>
 </ul>
 
 <h3>The telemetry privacy chain</h3>
@@ -239,7 +240,7 @@ a daemon restart mid-day can double-count a returning visitor (accepted, documen
 
 <h3>Deployment topology (placeholders for the real addresses)</h3>
 <ul>
-  <li><b>Hub</b> — 203.0.113.10: Postgres + gRPC on 50051 with TLS, dashboard behind nginx at <code>sentinel.example.com</code>.</li>
+  <li><b>Hub</b> — 203.0.113.10: Postgres + gRPC on 50051 with TLS, <code>sentiread</code> on 127.0.0.1:8081, nginx serving the dashboard at <code>sentinel.example.com</code>.</li>
   <li><b>Daemon</b> — 198.51.100.13 (the game server): tails nginx vhost logs + auth.log, relays the game's beacons, sends host metrics. Docker tailing optional via read-only ACLs.</li>
   <li>Hardened systemd units both sides; keys in <code>/etc/sentinel</code> (key file, never config); certbot renewal requires a hub restart (certs are read at startup).</li>
 </ul>
@@ -251,14 +252,14 @@ a daemon restart mid-day can double-count a returning visitor (accepted, documen
 
 <div class="kgrid">
   <div class="kpi"><b>313</b><span>tests passing — 285 unit + 28 integration (verified locally 2026-12-11; 4 tailer tests ignored on macOS, Postgres tests need <code>SENTINEL_TEST_DATABASE_URL</code>)</span></div>
-  <div class="kpi"><b>5</b><span>integration test files: beacon route, hub HTTP, proto round-trip, TLS handshake, Postgres telemetry</span></div>
+  <div class="kpi"><b>8</b><span>integration test files: beacon route, proto round-trip, TLS handshake, Postgres telemetry/retention/keys, read API</span></div>
   <div class="kpi"><b>6</b><span>migrations-applied tables; schema consolidated into two migration files</span></div>
   <div class="kpi"><b>4</b><span>docs: README, ARCHITECTURE, DEPLOY (7 sections), RUNBOOK (staged for the real two-server install) + telemetry client guide</span></div>
 </div>
 
 <h3>Code &amp; tooling</h3>
 <ul>
-  <li><b>Source</b> — ~13.5k lines: <code>src/hub</code> (grpc, auth, validate, retention, keys_cli, http, dashboard, telemetry_stats), <code>src/daemon</code> (mod loop, batcher, beacon, docker_logs, logs, metrics), <code>src/log_scanner</code> (tailer, parsers, filter, classifier, pipeline, scanner), <code>src/telemetry</code> (envelope, ua, visitor, app), <code>src/db</code> (pool, models, 6 repositories), plus <code>config.rs</code>, <code>error.rs</code>, <code>net.rs</code>, <code>wire.rs</code>, <code>setup.rs</code>.</li>
+  <li><b>Source</b> — <code>src/hub</code> (grpc, validate, retention, keys_cli, telemetry_stats), <code>src/daemon</code> (mod loop, batcher, beacon, docker_logs, logs, metrics), <code>src/log_scanner</code> (tailer, parsers, filter, classifier, pipeline, scanner), <code>src/telemetry</code> (envelope, ua, visitor, app), <code>src/db</code> (pool, models, 6 repositories), plus <code>config.rs</code>, <code>error.rs</code>, <code>net.rs</code>, <code>wire.rs</code>, <code>setup.rs</code>.</li>
   <li><b>Quality gates</b> — <code>cargo fmt --check</code>, <code>cargo clippy --all-targets -- -D warnings</code>, <code>cargo test</code> all pass on the current tree (re-verified 2026-12-11 after fixing a local protoc/abseil mismatch — an environment issue, not a code one). CI runs the same three on every PR and push to master.</li>
   <li><b>Deploy assets</b> — systemd units for both roles (syscall filters, <code>ProtectSystem=strict</code>, memory/CPU/task caps, adm-group log access, Docker ACL read-only path, key-file env), <code>hub.env.example</code>, <code>config.example.yaml</code> with the example exclusions.</li>
   <li><b>Docs</b> — README (quick start, TLS, layout), ARCHITECTURE (full walkthrough + "caveats that will actually bite you"), DEPLOY (build → hub → daemon → verify → ops → troubleshooting → telemetry §7), RUNBOOK (stage-by-stage for a hub and a game-server daemon), <code>docs/telemetry-client.md</code> (the page-side envelope contract).</li>
@@ -268,7 +269,7 @@ a daemon restart mid-day can double-count a returning visitor (accepted, documen
 <h3>What is <em>not</em> there yet</h3>
 <ul>
   <li>No alerting or notification path of any kind — threats are stored, nothing watches them.</li>
-  <li>No read API or dashboard for <code>log_entries</code>, <code>system_metrics</code> or agent liveness — that data is psql-only. The dashboard covers telemetry only.</li>
+  <li>The hub's in-memory ingest and edge counters have no display any more (the dashboard reads daemon liveness from Postgres).</li>
   <li>No integration test touches the daemon's main loop, the Docker path, or the metrics send path.</li>
   <li>No key rotation/expiry, no mTLS, no Prometheus endpoint, no config hot-reload.</li>
 </ul>

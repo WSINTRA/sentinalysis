@@ -62,7 +62,7 @@ batch.
 
 | Answer | When |
 |---|---|
-| `204` | Accepted. Some events may still have been dropped; they are counted on the dashboard. |
+| `204` | Accepted. Some events may still have been dropped; the daemon counts them in its journal. |
 | `400` | Not JSON, wrong `v`, bad `sid` or `ver`. Do not retry. |
 | `403` | `Origin` is not one of the app's configured origins. |
 | `404` | Unknown app. |

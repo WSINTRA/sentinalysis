@@ -14,8 +14,7 @@ reports to it. Nothing is reported unless a daemon is running.
 ```
 
 - **Hub** (`--hub`): gRPC ingestion, API-key auth, Postgres storage, daily
-  retention. Passive. Its only web side is the optional app-telemetry read
-  API and dashboard (`hub.http`, loopback behind nginx).
+  retention. Passive: no HTTP side, no dashboard of its own.
 - **Daemon** (`--daemon`): tails local logs (nginx access, auth.log), parses,
   filters noise, classifies threats, and forwards structured entries, system
   metrics and Docker container logs. No local database.
@@ -26,11 +25,14 @@ reports to it. Nothing is reported unless a daemon is running.
   [`docs/telemetry-client.md`](docs/telemetry-client.md).
 - **`hub-key`**: create / list / revoke agent API keys; `--telemetry-app`,
   `allow-telemetry` and `create-reader` for app telemetry.
-- **Read service** (`sentiread`): a separate binary that reads the same
-  Postgres with its own per-app key scoping — a `read:telemetry` key sees
-  exactly the apps on its key row (empty = none). Intended to run against a
-  read-only DB role; the hub's own read API and dashboard stay until the
-  standalone frontend replaces them.
+- **Read service** (`sentiread`): the dashboard's API. A separate binary
+  that reads the same Postgres (intended: a read-only DB role): a
+  `read:telemetry` key sees exactly the apps on its key row (empty = none),
+  and a `read:ops` key sees the operational data — hosts and metrics, nginx
+  and Docker logs, security events.
+- **Dashboard** (`web/`): Vite + React + Mantine + TanStack Query/Router,
+  built to static files. nginx serves it and proxies `/api/` to `sentiread`;
+  the reader key is entered on an unlock screen and sent as `X-API-KEY`.
 
 Identity is the API key: the hub reads `agent_id`/`hostname` from the key row.
 The wire protocol (`proto/sentinel.proto`) carries no identity fields.
@@ -97,22 +99,24 @@ crates/sentinel/        the hub + daemon binary
   proto/sentinel.proto  gRPC contract
   src/log_scanner/      tailer, parsers, filter, classifier, pipeline
   src/telemetry/        beacon envelope, UA families, day-salted visitor hash
-  src/hub/              grpc, validate, retention, keys_cli, http + dashboard
+  src/hub/              grpc, validate, retention, keys_cli, telemetry_stats
   src/daemon/           forwarding client, host logs, metrics, Docker logs, beacon route
-  src/db/               pool + repositories
+  src/db/               pool + repositories (read models and SQL)
   src/wire.rs           protocol limits both roles share
   src/net.rs            loopback / Tailscale address checks
 crates/sentinel-auth/   API-key auth shared by the hub and the read service
-crates/sentiread/       standalone telemetry read service (per-app key scoping)
+crates/sentiread/       read service and dashboard API (per-key scoping)
+web/                    dashboard (Vite, React, TypeScript, Mantine, TanStack)
 migrations/             consolidated schema + telemetry_events (shared)
 deploy/                 systemd units and env examples (see DEPLOY.md)
 ```
 
 ## Differences from v1
 
-Removed: TUI, REST API + React dashboard, local-DB daemon (the old daemon and
-agent are merged), service_tracker, PID files, app-event ingestion and the
-dashboard/app key roles. Keys are now agent-only.
+Removed: TUI, local-DB daemon (the old daemon and agent are merged),
+service_tracker, PID files and app-event ingestion. The React dashboard is
+back as a standalone static app in `web/` that reads through `sentiread`;
+keys are agent keys or reader keys (`read:telemetry` and/or `read:ops`).
 
 ## Development
 
@@ -132,4 +136,5 @@ SENTINEL_TEST_DATABASE_URL=postgresql://localhost/sentinel_test cargo test
 
 CI (`.github/workflows/ci.yml`) runs the same fmt, clippy and test commands on
 every pull request and on pushes to `master`, then `cargo audit` against the
-RustSec database (the Postgres tests skip there).
+RustSec database (the Postgres tests skip there), plus a `web` job with the
+dashboard's lint, typecheck, tests and build.

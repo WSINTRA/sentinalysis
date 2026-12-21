@@ -376,22 +376,23 @@ a web app on its server. The first app is a browser game. The page posts
 small JSON beacons to its own site; nginx hands them to the
 daemon on loopback; the daemon checks them, turns the visitor's address
 into a same-day hash, drops the address and user agent, and forwards the
-events to the hub. The hub stores them in `telemetry_events` and serves a
-read API and a dashboard. The page side is in
+events to the hub. The hub stores them in `telemetry_events`; `sentiread`
+serves the read API and the web dashboard (built from `web/`) reads it through
+`sentiread`. The page side is in
 [`docs/telemetry-client.md`](docs/telemetry-client.md).
 
 ```text
 browser ──POST https://game.example.com/api/beacon──▶ nginx (198.51.100.13)
         ──▶ daemon 127.0.0.1:9100  (origin, size, rate, bot flag, visitor hash; IP + UA dropped)
         ──gRPC/TLS SendTelemetry──▶ hub sentinel.example.com:50051 (203.0.113.10)
-        ──▶ Postgres telemetry_events ──▶ https://sentinel.example.com/dashboard
+        ──▶ Postgres telemetry_events ──▶ sentiread ──▶ https://sentinel.example.com
 ```
 
 The layout this section sets up:
 
 | Machine | Runs |
 |---|---|
-| Hub server, 203.0.113.10 | Postgres, `sentinel --hub` (gRPC with TLS on :50051, HTTP on 127.0.0.1:8080), nginx serving `sentinel.example.com` |
+| Hub server, 203.0.113.10 | Postgres, `sentinel --hub` (gRPC with TLS on :50051), `sentiread` (HTTP on 127.0.0.1:8081), nginx serving `sentinel.example.com` (the dashboard and `/api/`) |
 | App server, 198.51.100.13 | nginx for `shop.example.com` and `game.example.com`, one `sentinel --daemon` doing both jobs |
 
 Addresses and names in this section are placeholders; the real ones are kept
@@ -492,18 +493,21 @@ one 20 requests/minute budget**. That is fine for the one daemon here, but not
 for several. Certificate renewals need only an nginx reload, with no hub
 restart.
 
-**HTTP (read API and dashboard).** The hub's HTTP side has no TLS of its own
-and refuses a non-loopback bind. Enable it on loopback and put it behind nginx:
+**The read service and the dashboard.** The hub has no HTTP side; remove any
+`hub.http:` block left in `/etc/sentinel/hub.yaml` (it is ignored). The
+dashboard is a static build served by nginx, and every API call is proxied to
+`sentiread` on loopback (install it as in section 8). Build the dashboard and
+put the files where nginx can read them:
 
-```yaml
-hub:
-  telemetry_retention_days: 90
-  http:
-    enabled: true
-    host: 127.0.0.1
-    port: 8080
-    public_url: https://sentinel.example.com
+```bash
+cd web
+npm ci && npm run build
+sudo install -d -m 0755 -o root -g root /opt/sentinel/web
+sudo cp -r dist/. /opt/sentinel/web/
 ```
+
+`sentiread` binds `127.0.0.1:8081` by default and refuses a non-loopback bind;
+see section 8. The nginx server for `sentinel.example.com`:
 
 ```nginx
 server {
@@ -513,11 +517,24 @@ server {
     ssl_certificate     /etc/letsencrypt/live/sentinel.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/sentinel.example.com/privkey.pem;
     access_log off;                      # dashboard users are not monitored traffic
-    location / {
-        proxy_pass http://127.0.0.1:8080;
+
+    root /opt/sentinel/web;
+    add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" always;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8081;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;   # per-caller auth budget
     }
+    # Hashed assets are immutable; index.html must be revalidated. `expires`
+    # is used instead of add_header so the server-level headers stay in force.
+    location /assets/ { expires 1y; }
+    location = /index.html { expires -1; }
+    # Client-side routes (/hosts/web-01, ...) all serve the app shell.
+    location / { try_files $uri /index.html; }
 }
 server {
     listen 80;
@@ -526,9 +543,11 @@ server {
 }
 ```
 
-Restart the hub and look for `hub HTTP listening http=127.0.0.1:8080`. The hub
-sets its own security headers on every response (content security policy,
-HSTS, no framing, no caching), so nginx does not need to add them.
+`style-src 'unsafe-inline'` is needed because Mantine injects styles at
+runtime; scripts are still `'self'` only (no inline script, no third-party
+fonts). API responses carry the same security headers from `sentiread`
+itself. Reload nginx (`sudo nginx -t && sudo systemctl reload nginx`) and look
+for `sentiread HTTP listening` in `journalctl -u sentiread`.
 
 ### 7.3 Keys
 
@@ -554,11 +573,13 @@ sudo -u sentinel bash -c 'set -a; . /etc/sentinel/hub.env; \
 `allow-telemetry` replaces the list, so name every app (for example
 `demo-game shop` later). It takes effect within 60 seconds.
 
-A reader key for the dashboard and API (it can read telemetry and nothing
-else, and ingest nothing):
+A reader key for the dashboard and API. `--ops` grants `read:ops` (hosts,
+metrics, nginx and Docker logs, security); `--telemetry-app` lists the apps it
+may read, and the key sees no other apps:
 
 ```bash
-sudo -u sentinel bash -c 'set -a; . /etc/sentinel/hub.env; sentinel hub-key create-reader dashboard'
+sudo -u sentinel bash -c 'set -a; . /etc/sentinel/hub.env; \
+  sentinel hub-key create-reader dashboard --telemetry-app demo-game --ops'
 ```
 
 ### 7.4 The game server (198.51.100.13)
@@ -662,24 +683,35 @@ curl -s -u "me:snt_<reader key>" \
   'https://sentinel.example.com/api/v1/telemetry/insights?app=demo-game&days=1' | head -c 300
 ```
 
-Then open `https://sentinel.example.com/dashboard`. The browser asks
-for a password: any user name, with the reader key as the password. The
-"Hub and daemons" panel shows each daemon's last forward and its edge
-counters (beacons accepted, refused by reason, events dropped).
+Then open `https://sentinel.example.com` and unlock with the reader key (it is
+stored in the tab's session storage, or on the device if "remember" is
+ticked, and sent as `X-API-KEY`). The Hosts page shows each daemon's online
+state and latest metrics; the Telemetry section shows the app insights.
 
-Read API (all need a `read:telemetry` key as `X-API-KEY`, `Bearer`, or the
-Basic password):
+Read API (all need an API key as `X-API-KEY`, `Bearer`, or the Basic
+password; `read:telemetry` for the telemetry routes, `read:ops` for the
+operational ones):
 
-| Route | Gives |
-|---|---|
-| `GET /api/v1/health` | `{"status":"ok"}`, no key needed |
-| `GET /api/v1/telemetry/apps` | apps with data |
-| `GET /api/v1/telemetry/insights?app=demo-game&days=7` | the whole insights document; or `from=2026-12-01&to=2026-12-07` (UTC dates, inclusive), up to 366 days |
-| `GET /api/v1/hub/status` | ingest counters since the hub started, per daemon |
+| Route | Permission | Gives |
+|---|---|---|
+| `GET /api/v1/health` | none | `{"status":"ok"}` |
+| `GET /api/v1/status` | any key | clock, version and the key's read permissions |
+| `GET /api/v1/telemetry/apps` | `read:telemetry` | the apps on the key row |
+| `GET /api/v1/telemetry/insights?app=demo-game&days=7` | `read:telemetry` | the whole insights document; or `from=2026-12-01&to=2026-12-07` (UTC dates, inclusive), up to 366 days |
+| `GET /api/v1/hosts` | `read:ops` | daemons: online, last seen, latest metrics, telemetry active |
+| `GET /api/v1/hosts/{host}/metrics?range=24h` | `read:ops` | downsampled CPU, memory, disk, load and network series (`1h`, `6h`, `24h`, `7d`) |
+| `GET /api/v1/nginx/services?days=1` | `read:ops` | per vhost: requests, 5xx, noise, client IPs, p95, threats |
+| `GET /api/v1/nginx/{host}/{service}/summary?days=1` | `read:ops` | status classes, percentiles, traffic buckets, top paths and clients, noise reasons |
+| `GET /api/v1/docker/containers?days=1` | `read:ops` | per container: lines, errors, last line |
+| `GET /api/v1/security/summary?days=1&host=&service=` | `read:ops` | security events by level and category, top source addresses, latest |
+| `GET /api/v1/logs?kind=nginx&host=&service=&level=&threat=&status=&noise=&security=&q=&days=&before=&limit=` | `read:ops` | entries newest first plus a `next_before` cursor; a text search spans at most 7 days |
 
 Insights exclude bot-flagged events, except the `bot_sessions` count.
 `visitor_days` sums each day's unique visitors: hashes from different days
 cannot be matched, so there is no unique-visitor count over a whole window.
+The hub's in-memory ingest counters (previously `/api/v1/hub/status`) have no
+endpoint any more; the dashboard's daemons panel reads `agents` and recent
+telemetry events instead.
 
 ### 7.6 Troubleshooting telemetry
 
@@ -691,29 +723,40 @@ cannot be matched, so there is no unique-visitor count over a whole window.
 | Beacons `204` but nothing on the hub | The key lacks the app: `app_not_allowed` on the status panel, and a hub warning. Run `hub-key allow-telemetry`. |
 | Daemon logs `hub refused telemetry batch; dropped` | The key lacks `ingest:telemetry`. |
 | Every visitor counts as the same person, or everyone gets `429` | nginx is not setting `X-Real-IP`, or a CDN hides the address (use `real_ip`). |
-| Dashboard keeps asking for a password | Wrong key, or it is not a reader key (`403` means a valid key without `read:telemetry`). |
+| Dashboard returns to the unlock screen | The key was rejected (revoked, wrong, or the DB was recreated). Unlock with a current reader key. |
+| A dashboard section says the key lacks a permission | Create the key with `--ops` (operational sections) or `--telemetry-app` (app telemetry). |
+| Dashboard says "too many requests" | The 20 requests/minute per address budget is spent; wait a minute. |
 
 ## 8. Read service (`sentiread`)
 
-`sentiread` is a second binary in the workspace: it reads the same Postgres
-and serves the telemetry insights API with **per-app key scoping** — a
-`read:telemetry` key sees exactly the apps on its `api_keys.telemetry_apps`
-row (empty = none), `/api/v1/telemetry/apps` returns that list, and
-`/insights` for any other app is `403`. It never writes and never ingests.
-The hub's own read API and dashboard keep working unchanged; run `sentiread`
-when you want an independent read path (e.g. per-client keys for a future
-standalone frontend).
+`sentiread` is the dashboard's API and the per-key read path: a separate
+binary in the workspace that reads the same Postgres (with a read-only role)
+and serves the telemetry insights and the operational data. It never writes
+and never ingests. The key row decides what a caller sees:
+
+- `read:telemetry` — exactly the apps on its `api_keys.telemetry_apps` row
+  (empty = none); `/api/v1/telemetry/apps` returns that list and
+  `/insights` for any other app is `403`.
+- `read:ops` — the operational sections: hosts and metrics, nginx and Docker
+  logs, security events. Keys meant for a client's app must not carry it:
+  those endpoints expose client addresses and raw request lines.
+
+The dashboard (section 7.2) needs `sentiread` running; the dashboard's
+reader key carries `--ops` and one `--telemetry-app` per app it shows.
 
 ### 8.1 Read-only role
 
-The service is meant to connect with a role that cannot write, so a bug
-cannot touch data:
+The service connects with a role that cannot write, so a bug cannot touch
+data. It needs `SELECT` on every table it reads, and a statement timeout so
+a heavy dashboard query cannot hold the database:
 
 ```sql
 CREATE ROLE sentinel_read LOGIN PASSWORD 'CHANGE-ME';
 GRANT CONNECT ON DATABASE sentinel TO sentinel_read;
 GRANT USAGE ON SCHEMA public TO sentinel_read;
-GRANT SELECT ON api_keys, telemetry_events TO sentinel_read;
+GRANT SELECT ON api_keys, telemetry_events, log_entries, services,
+                system_metrics, agents TO sentinel_read;
+ALTER ROLE sentinel_read SET statement_timeout = '15s';
 ```
 
 ### 8.2 Install
@@ -728,17 +771,22 @@ systemctl daemon-reload && systemctl enable --now sentiread
 ```
 
 Optional `/etc/sentinel/sentiread.yaml` overrides the bind (defaults
-`127.0.0.1:8081`); a non-loopback bind is refused without nginx in front,
-the same rule as the hub's HTTP side. nginx proxies the public name to
-`127.0.0.1:8081` exactly as it does for the hub's dashboard.
+`127.0.0.1:8081`); a non-loopback bind is refused without nginx in front.
+nginx proxies `/api/` on the public name to `127.0.0.1:8081` (section 7.2).
 
 ### 8.3 Keys
 
 ```bash
+# The operator's dashboard key: operational data plus the apps it may show.
+sentinel hub-key create-reader dashboard --telemetry-app demo-game --ops
+
+# A per-app key for a client or tool: telemetry insights only, no logs.
 sentinel hub-key create-reader client-acme --telemetry-app acme-game
 ```
 
 The key is scoped at creation; there is no in-place "allow read" command —
-re-issue the key to change its apps (the running service picks the change
-up within the 60s key-cache TTL). A key with no `--telemetry-app` sees no
-apps at all.
+re-issue the key to change its apps or permissions (the running service
+picks the change up within the 60s key-cache TTL). A key with no
+`--telemetry-app` sees no apps at all. Every key is limited to 20 requests
+per minute per source address (cache hits included); the dashboard stays
+under it, and a burst from a script will see `429`.
