@@ -3,3 +3,7 @@
 .env.*
 # Real addresses and hostnames behind the docs' placeholders.
 /deploy/private-notes.md
+# Personal deploy notes, not repo docs.
+/deploy_to_hub.md
+/web/node_modules/
+/web/dist/
