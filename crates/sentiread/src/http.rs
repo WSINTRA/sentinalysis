@@ -1,12 +1,13 @@
-//! The read service's HTTP side: the per-app telemetry read API.
+//! The read service's HTTP side: the dashboard's API.
 //!
 //! Bound to loopback by default; nginx terminates TLS for the public name
-//! and proxies here. Every route but `/api/v1/health` needs a
-//! `read:telemetry` key, given as `X-API-KEY`, `Authorization: Bearer`, or
-//! as the password of HTTP Basic. The key row's app allowlist decides
-//! what the caller may see: `/apps` returns exactly the allowed apps and
-//! `/insights` refuses any other app with 403. Authentication runs through
-//! its own [`AuthService`], separate from the hub's.
+//! and proxies here. Every route but `/api/v1/health` needs an API key,
+//! given as `X-API-KEY`, `Authorization: Bearer`, or as the password of
+//! HTTP Basic. The key row decides what the caller may see: a
+//! `read:telemetry` key reads exactly the apps on its allowlist (empty =
+//! none), and a `read:ops` key reads the operational data (hosts and
+//! metrics, nginx and Docker logs, security events). Authentication runs
+//! through its own [`AuthService`].
 
 use std::sync::Arc;
 
@@ -14,24 +15,34 @@ use actix_web::http::header;
 use actix_web::{HttpRequest, HttpResponse, web};
 use base64::Engine as _;
 use chrono::Utc;
+use sentinel::db::repositories::agent_repo::AgentRepository;
+use sentinel::db::repositories::log_entry_repo::LogEntryRepository;
+use sentinel::db::repositories::system_metric_repo::SystemMetricRepository;
 use sentinel::db::repositories::telemetry_repo::TelemetryRepository;
-use sentinel::hub::http::InsightsQuery;
 use sentinel_auth::{AuthError, AuthService, Permission, Principal};
+
+use crate::query::InsightsQuery;
 
 /// What the handlers share.
 pub struct HttpState {
     pub auth: AuthService,
     pub telemetry: TelemetryRepository,
+    pub logs: LogEntryRepository,
+    pub metrics: SystemMetricRepository,
+    pub agents: AgentRepository,
 }
 
 impl HttpState {
     /// Builds the state from the pool: auth over the read-only key store,
-    /// queries over the telemetry repository.
+    /// queries over the repositories the dashboard reads.
     #[must_use]
     pub fn new(pool: sqlx::PgPool) -> Self {
         Self {
             auth: AuthService::new(Arc::new(crate::store::ReadKeyStore::new(pool.clone()))),
-            telemetry: TelemetryRepository::new(pool),
+            telemetry: TelemetryRepository::new(pool.clone()),
+            logs: LogEntryRepository::new(pool.clone()),
+            metrics: SystemMetricRepository::new(pool.clone()),
+            agents: AgentRepository::new(pool),
         }
     }
 }
@@ -40,9 +51,31 @@ impl HttpState {
 pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<HttpState>) {
     cfg.app_data(state)
         .route("/api/v1/health", web::get().to(health))
+        .route("/api/v1/status", web::get().to(status))
         .route("/api/v1/telemetry/apps", web::get().to(apps))
         .route("/api/v1/telemetry/insights", web::get().to(insights))
-        .route("/api/v1/status", web::get().to(status));
+        .route("/api/v1/hosts", web::get().to(crate::ops::hosts))
+        .route(
+            "/api/v1/hosts/{host}/metrics",
+            web::get().to(crate::ops::host_metrics),
+        )
+        .route(
+            "/api/v1/nginx/services",
+            web::get().to(crate::ops::nginx_services),
+        )
+        .route(
+            "/api/v1/nginx/{host}/{service}/summary",
+            web::get().to(crate::ops::nginx_summary),
+        )
+        .route(
+            "/api/v1/docker/containers",
+            web::get().to(crate::ops::docker_containers),
+        )
+        .route(
+            "/api/v1/security/summary",
+            web::get().to(crate::ops::security_summary),
+        )
+        .route("/api/v1/logs", web::get().to(crate::ops::logs));
 }
 
 const SECURITY_HEADERS: [(&str, &str); 6] = [
@@ -60,11 +93,19 @@ const SECURITY_HEADERS: [(&str, &str); 6] = [
     ("cache-control", "no-store"),
 ];
 
-fn secure(mut builder: actix_web::HttpResponseBuilder) -> actix_web::HttpResponseBuilder {
+/// Adds the security headers to a response builder.
+pub(crate) fn secure(
+    mut builder: actix_web::HttpResponseBuilder,
+) -> actix_web::HttpResponseBuilder {
     for h in SECURITY_HEADERS {
         builder.insert_header(h);
     }
     builder
+}
+
+/// A 400 with a message for a bad parameter.
+pub(crate) fn bad_request(message: &str) -> HttpResponse {
+    secure(HttpResponse::BadRequest()).json(serde_json::json!({ "error": message }))
 }
 
 /// The raw key from `X-API-KEY`, `Bearer`, or the Basic password.
@@ -110,13 +151,16 @@ fn unauthorized(message: &str) -> HttpResponse {
         .json(serde_json::json!({ "error": message }))
 }
 
-/// Checks the caller holds `read:telemetry`; `Ok` is the authenticated
+/// Authenticates the caller: any active key. `Ok` is the authenticated
 /// principal, `Err` the refusal to send. The `Err` is a full response by
 /// design — handlers return it unchanged.
 #[allow(clippy::result_large_err)]
-async fn reader(req: &HttpRequest, state: &HttpState) -> Result<Principal, HttpResponse> {
+pub(crate) async fn authenticate(
+    req: &HttpRequest,
+    state: &HttpState,
+) -> Result<Principal, HttpResponse> {
     let Some(key) = presented_key(req) else {
-        return Err(unauthorized("a read:telemetry key is required"));
+        return Err(unauthorized("an API key is required"));
     };
     let ip = caller_ip(req);
     if state.auth.check_ip_budget(&ip).is_err() {
@@ -124,9 +168,7 @@ async fn reader(req: &HttpRequest, state: &HttpState) -> Result<Principal, HttpR
             .json(serde_json::json!({ "error": "too many attempts" })));
     }
     match state.auth.authenticate(&key).await {
-        Ok(principal) if principal.require(Permission::ReadTelemetry).is_ok() => Ok(principal),
-        Ok(_) => Err(secure(HttpResponse::Forbidden())
-            .json(serde_json::json!({ "error": "key lacks read:telemetry" }))),
+        Ok(principal) => Ok(principal),
         Err(AuthError::Storage(e)) => {
             tracing::error!("read-service auth storage failure: {e}");
             Err(secure(HttpResponse::InternalServerError())
@@ -141,14 +183,44 @@ async fn reader(req: &HttpRequest, state: &HttpState) -> Result<Principal, HttpR
     }
 }
 
+/// Authenticates the caller and requires `permission`.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn require(
+    req: &HttpRequest,
+    state: &HttpState,
+    permission: Permission,
+) -> Result<Principal, HttpResponse> {
+    let principal = authenticate(req, state).await?;
+    if let Err(denied) = principal.require(permission) {
+        return Err(secure(HttpResponse::Forbidden())
+            .json(serde_json::json!({ "error": denied.to_string() })));
+    }
+    Ok(principal)
+}
+
 async fn health() -> HttpResponse {
     secure(HttpResponse::Ok()).json(serde_json::json!({ "status": "ok" }))
+}
+
+/// Service status: clock, version and the key's read permissions. The
+/// dashboard's unlock screen calls this to verify a key and learn which
+/// sections it may open.
+async fn status(req: HttpRequest, state: web::Data<HttpState>) -> HttpResponse {
+    let principal = match authenticate(&req, &state).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    secure(HttpResponse::Ok()).json(serde_json::json!({
+        "now": Utc::now(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "permissions": principal.read_permissions(),
+    }))
 }
 
 /// The apps this key may read — exactly its allowlist, empty when the key
 /// carries none. Never the whole table: app names are not public.
 async fn apps(req: HttpRequest, state: web::Data<HttpState>) -> HttpResponse {
-    let principal = match reader(&req, &state).await {
+    let principal = match require(&req, &state, Permission::ReadTelemetry).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
@@ -162,15 +234,13 @@ async fn insights(
     query: web::Query<InsightsQuery>,
     state: web::Data<HttpState>,
 ) -> HttpResponse {
-    let principal = match reader(&req, &state).await {
+    let principal = match require(&req, &state, Permission::ReadTelemetry).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
     let (from, to) = match query.window(Utc::now()) {
         Ok(w) => w,
-        Err(e) => {
-            return secure(HttpResponse::BadRequest()).json(serde_json::json!({ "error": e }));
-        }
+        Err(e) => return bad_request(&e),
     };
     if !principal.may_read(&query.app) {
         return secure(HttpResponse::Forbidden())
@@ -182,20 +252,9 @@ async fn insights(
     }
 }
 
-/// Service status: clock and version. Hub-level counters stay with the
-/// hub; this service has none of its own.
-async fn status(req: HttpRequest, state: web::Data<HttpState>) -> HttpResponse {
-    if let Err(resp) = reader(&req, &state).await {
-        return resp;
-    }
-    secure(HttpResponse::Ok()).json(serde_json::json!({
-        "now": Utc::now(),
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
-}
-
-fn internal(e: &sentinel::error::SentinelError) -> HttpResponse {
-    tracing::error!("telemetry query failed: {e}");
+/// A failed query: logged with context, the caller gets a generic 500.
+pub(crate) fn internal(e: &sentinel::error::SentinelError) -> HttpResponse {
+    tracing::error!("read query failed: {e}");
     secure(HttpResponse::InternalServerError()).json(serde_json::json!({ "error": "query failed" }))
 }
 

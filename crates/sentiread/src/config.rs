@@ -2,7 +2,7 @@
 //!
 //! A missing config file is exactly the sum of the defaults below: the
 //! service binds loopback and nginx terminates TLS in front, the same
-//! posture as the hub's HTTP side.
+//! posture as the hub's gRPC bind guard.
 
 use serde::{Deserialize, Serialize};
 
