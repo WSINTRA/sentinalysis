@@ -14,7 +14,6 @@ use sentinel::db::repositories::telemetry_repo::{InsertTelemetryEvent, Telemetry
 use sentinel::hub::grpc::IngestService;
 use sentinel::hub::pb::ingest_server::Ingest;
 use sentinel::hub::pb::{TelemetryEvent, TelemetryRequest};
-use sentinel::hub::telemetry_stats::TelemetryStats;
 use sentinel_auth::{generate_key, hash_key};
 
 async fn pool() -> Option<sqlx::PgPool> {
@@ -77,7 +76,7 @@ fn event(app: &str, session: &str, seq: u32, idx: u32, name: &str) -> TelemetryE
 }
 
 fn call(raw_key: &str, events: Vec<TelemetryEvent>) -> Request<TelemetryRequest> {
-    let mut req = Request::new(TelemetryRequest { events, edge: None });
+    let mut req = Request::new(TelemetryRequest { events });
     req.metadata_mut()
         .insert("x-api-key", raw_key.parse().unwrap());
     req
@@ -98,8 +97,7 @@ async fn test_ingest_allowlist_dedupe_and_insights() {
         std::slice::from_ref(&app),
     )
     .await;
-    let stats = TelemetryStats::new();
-    let ingest = IngestService::new(pool.clone()).with_stats(stats.clone());
+    let ingest = IngestService::new(pool.clone());
 
     let mut start = event(&app, "sessionAAAA1", 0, 0, "start");
     start.labels.insert("src.s".into(), "instagram".into());
@@ -129,10 +127,6 @@ async fn test_ingest_allowlist_dedupe_and_insights() {
         .unwrap()
         .into_inner();
     assert_eq!(again.count, 0, "a retried batch is stored once");
-    let snap = stats.snapshot();
-    assert_eq!(snap.rejected["app_not_allowed"], 2);
-    assert_eq!(snap.duplicates, 4);
-    assert!(snap.agents["pg-agent"].last_forward.is_some());
 
     // Keys without the grant are refused.
     let logs_only = key(

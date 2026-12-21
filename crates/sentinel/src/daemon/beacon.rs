@@ -20,7 +20,7 @@
 //! Nothing here logs an address, a user agent or a body. This route never
 //! sees the tailed nginx logs, and the log pipeline never sees this salt.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::{Mutex, MutexGuard};
@@ -40,7 +40,7 @@ use crate::config::BeaconConfig;
 use crate::daemon::HubClient;
 use crate::daemon::batcher::BoundedBatcher;
 use crate::error::SentinelError;
-use crate::hub::pb::{EdgeStats, TelemetryEvent, TelemetryRequest};
+use crate::hub::pb::{TelemetryEvent, TelemetryRequest};
 use crate::telemetry::envelope::{
     BeaconEvent, EdgeContext, Limits, parse_envelope, validate_envelope,
 };
@@ -56,11 +56,16 @@ pub struct BeaconState {
     salt: Mutex<DaySalt>,
     limiter: RateLimiter<IpAddr, DashMapStateStore<IpAddr>, DefaultClock>,
     buffer: Mutex<BoundedBatcher<TelemetryEvent>>,
-    counters: Mutex<EdgeStats>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn refuse(reason: &str, status: StatusCode) -> HttpResponse {
+    HttpResponse::build(status)
+        .content_type("text/plain")
+        .body(reason.to_string())
 }
 
 impl BeaconState {
@@ -80,18 +85,7 @@ impl BeaconState {
             salt: Mutex::new(DaySalt::new(Utc::now())),
             limiter: RateLimiter::keyed(Quota::per_minute(per_minute)),
             buffer: Mutex::new(BoundedBatcher::new(config.buffer_max)),
-            counters: Mutex::new(EdgeStats::default()),
         }
-    }
-
-    fn refuse(&self, reason: &str, status: StatusCode) -> HttpResponse {
-        *lock(&self.counters)
-            .refused
-            .entry(reason.to_string())
-            .or_default() += 1;
-        HttpResponse::build(status)
-            .content_type("text/plain")
-            .body(reason.to_string())
     }
 
     /// Events waiting for the hub.
@@ -103,35 +97,6 @@ impl BeaconState {
     /// Takes up to `n` buffered events.
     pub fn drain(&self, n: usize) -> Vec<TelemetryEvent> {
         lock(&self.buffer).drain(n)
-    }
-
-    /// Takes the counters since the last successful report.
-    pub fn take_edge_stats(&self) -> EdgeStats {
-        let mut stats = std::mem::take(&mut *lock(&self.counters));
-        stats.buffer_dropped += lock(&self.buffer).take_dropped();
-        stats
-    }
-
-    /// Puts back a batch and its counters after a failed send.
-    pub fn restore(&self, events: Vec<TelemetryEvent>, stats: EdgeStats) {
-        lock(&self.buffer).requeue_front(events);
-        let mut c = lock(&self.counters);
-        c.beacons_accepted += stats.beacons_accepted;
-        c.events_accepted += stats.events_accepted;
-        c.buffer_dropped += stats.buffer_dropped;
-        for (k, v) in stats.refused {
-            *c.refused.entry(k).or_default() += v;
-        }
-        for (k, v) in stats.dropped {
-            *c.dropped.entry(k).or_default() += v;
-        }
-    }
-
-    fn count_dropped(&self, reason: &str, n: u64) {
-        *lock(&self.counters)
-            .dropped
-            .entry(reason.to_string())
-            .or_default() += n;
     }
 
     /// Forgets rate-limit state for quiet addresses (bounded memory).
@@ -168,11 +133,11 @@ async fn beacon(
 ) -> HttpResponse {
     let app = path.into_inner();
     let Some(origins) = state.apps.get(&app) else {
-        return state.refuse("unknown_app", StatusCode::NOT_FOUND);
+        return refuse("unknown_app", StatusCode::NOT_FOUND);
     };
     let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
     if !origin.is_some_and(|o| origins.iter().any(|a| a == o)) {
-        return state.refuse("origin", StatusCode::FORBIDDEN);
+        return refuse("origin", StatusCode::FORBIDDEN);
     }
     let declared = req
         .headers()
@@ -180,22 +145,22 @@ async fn beacon(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
     if declared.is_some_and(|n| n > state.max_body) {
-        return state.refuse("too_large", StatusCode::PAYLOAD_TOO_LARGE);
+        return refuse("too_large", StatusCode::PAYLOAD_TOO_LARGE);
     }
     let Some(ip) = client_ip(&req, state.trust_x_real_ip) else {
-        return state.refuse("no_address", StatusCode::BAD_REQUEST);
+        return refuse("no_address", StatusCode::BAD_REQUEST);
     };
     if state.limiter.check_key(&ip).is_err() {
-        return state.refuse("rate", StatusCode::TOO_MANY_REQUESTS);
+        return refuse("rate", StatusCode::TOO_MANY_REQUESTS);
     }
 
     let mut bytes = web::BytesMut::new();
     while let Some(chunk) = body.next().await {
         let Ok(chunk) = chunk else {
-            return state.refuse("bad_body", StatusCode::BAD_REQUEST);
+            return refuse("bad_body", StatusCode::BAD_REQUEST);
         };
         if bytes.len() + chunk.len() > state.max_body {
-            return state.refuse("too_large", StatusCode::PAYLOAD_TOO_LARGE);
+            return refuse("too_large", StatusCode::PAYLOAD_TOO_LARGE);
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -209,7 +174,7 @@ async fn beacon(
     );
     let envelope = match parse_envelope(&bytes) {
         Ok(envelope) => envelope,
-        Err(why) => return state.refuse(why.as_str(), StatusCode::BAD_REQUEST),
+        Err(why) => return refuse(why.as_str(), StatusCode::BAD_REQUEST),
     };
     let webdriver = envelope
         .evs
@@ -229,17 +194,9 @@ async fn beacon(
     };
     let validated = match validate_envelope(envelope, &ctx, &state.limits) {
         Ok(v) => v,
-        Err(why) => return state.refuse(why.as_str(), StatusCode::BAD_REQUEST),
+        Err(why) => return refuse(why.as_str(), StatusCode::BAD_REQUEST),
     };
 
-    {
-        let mut c = lock(&state.counters);
-        c.beacons_accepted += 1;
-        c.events_accepted += validated.events.len() as u64;
-        for why in &validated.dropped {
-            *c.dropped.entry(why.as_str().to_string()).or_default() += 1;
-        }
-    }
     let mut buffer = lock(&state.buffer);
     for event in validated.events {
         buffer.push(to_wire(event));
@@ -326,9 +283,8 @@ pub enum Flushed {
     Refused(usize),
 }
 
-/// Sends up to `batch_size` buffered events with the counters. With no
-/// event waiting it still sends the counters if any moved, so a site whose
-/// every beacon is refused (a wrong origin, say) is reported in the next batch.
+/// Sends up to `batch_size` buffered events. With no event waiting there is
+/// nothing to send.
 pub async fn flush_once(
     state: &BeaconState,
     sink: &impl TelemetrySink,
@@ -336,14 +292,10 @@ pub async fn flush_once(
 ) -> Flushed {
     let events = state.drain(batch_size);
     let n = events.len();
-    let edge = state.take_edge_stats();
-    if n == 0 && edge == EdgeStats::default() {
+    if n == 0 {
         return Flushed::Nothing;
     }
-    let request = TelemetryRequest {
-        events,
-        edge: Some(edge.clone()),
-    };
+    let request = TelemetryRequest { events };
     match sink.send(request.clone()).await {
         Ok(()) => Flushed::Sent(n),
         Err(SendError::Rejected(why)) => {
@@ -352,15 +304,11 @@ pub async fn flush_once(
                 error = %why,
                 "hub refused telemetry batch; dropped (check the key's telemetry apps)"
             );
-            state.restore(Vec::new(), edge);
-            if n > 0 {
-                state.count_dropped("hub_refused", n as u64);
-            }
             Flushed::Refused(n)
         }
         Err(SendError::Transient(why)) => {
             tracing::warn!(events = n, error = %why, "telemetry send failed; will retry");
-            state.restore(request.events, edge);
+            lock(&state.buffer).requeue_front(request.events);
             Flushed::Requeued(n)
         }
     }
@@ -450,16 +398,6 @@ fn spawn_server(
             handle.stop(true).await;
         }
     });
-}
-
-/// Counters as a plain map (for tests and logs).
-#[must_use]
-pub fn refused_counts(state: &BeaconState) -> BTreeMap<String, u64> {
-    lock(&state.counters)
-        .refused
-        .iter()
-        .map(|(k, v)| (k.clone(), *v))
-        .collect()
 }
 
 #[cfg(test)]

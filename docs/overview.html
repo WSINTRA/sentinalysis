@@ -220,7 +220,7 @@ revoking a key cuts a host off within the cache TTL.
   <li><b>Authorize</b> — per-IP budget (governor, 20/min) before any hashing → key-format regex → 60s verified-principal cache → indexed <code>key_id</code> lookup → exactly one argon2 verify on miss. Failures are audit-logged; successes are not.</li>
   <li><b>Validate</b> — shapes and bounds only (level/threat vocabularies, IP parse, path length, message truncation at 16KB on a char boundary, timestamp window: ≤5 min future, ≤30 days past). The hub never re-parses or re-classifies.</li>
   <li><b>Store</b> — one multi-row INSERT per batch (14 binds per log entry); service rows resolved/created per request with an in-request cache; invalid lines are rejected individually and counted, never silently dropped.</li>
-  <li><b>Telemetry ingest</b> — the same envelope rules the daemon applied are re-checked hub-side (a daemon is trusted to relay, not to be correct); per-key app allowlist; dedupe via unique index + <code>ON CONFLICT DO NOTHING</code>; edge counters (accepted/refused/dropped) ride along and are counted in the hub process.</li>
+  <li><b>Telemetry ingest</b> — the same envelope rules the daemon applied are re-checked hub-side (a daemon is trusted to relay, not to be correct); per-key app allowlist; dedupe via unique index + <code>ON CONFLICT DO NOTHING</code>; edge counters (accepted/refused/dropped) are counted in the daemon journal.</li>
 </ul>
 
 <h3>The telemetry privacy chain</h3>
@@ -269,7 +269,7 @@ a daemon restart mid-day can double-count a returning visitor (accepted, documen
 <h3>What is <em>not</em> there yet</h3>
 <ul>
   <li>No alerting or notification path of any kind — threats are stored, nothing watches them.</li>
-  <li>The hub's in-memory ingest and edge counters have no display any more (the dashboard reads daemon liveness from Postgres).</li>
+  <li>The hub keeps no ingest counters of its own; the daemon counts its beacons and drops in its journal, and the dashboard reads daemon liveness from Postgres.</li>
   <li>No integration test touches the daemon's main loop, the Docker path, or the metrics send path.</li>
   <li>No key rotation/expiry, no mTLS, no Prometheus endpoint, no config hot-reload.</li>
 </ul>
@@ -450,8 +450,8 @@ than replace it.
   </div>
   <div class="card">
     <h3 style="margin-top:0">Make it observable — self-monitoring</h3>
-    <p>The telemetry path already ships edge counters (accepted/refused/dropped/buffer-dropped)
-    to the dashboard. Extend the same pattern to logs and metrics: parse-failure counts,
+    <p>The daemon already counts its own edge events (accepted/refused/dropped/buffer-dropped)
+    in its journal. Extend the same pattern to logs and metrics: parse-failure counts,
     drop counts, send latencies, a Prometheus <code>/metrics</code> endpoint. A monitor that
     can't report its own gaps is the main operational risk.</p>
   </div>

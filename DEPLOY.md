@@ -651,8 +651,7 @@ daemon:
 Restart the daemon and look for `telemetry beacon route listening`.
 
 **Request budget.** Telemetry adds at most one `SendTelemetry` per
-`flush_interval_secs` (30 s), and only when events are waiting or a counter
-moved (a refused beacon is reported even when nothing else is sent). That is two
+`flush_interval_secs` (30 s), and only when events are waiting. That is two
 calls a minute on top of the roughly 14 from metrics and logs, under the
 hub's 20 per minute per address. Do not set the flush interval below 15
 seconds. While the hub is away, events wait in memory (up to `buffer_max`,
@@ -709,8 +708,8 @@ operational ones):
 Insights exclude bot-flagged events, except the `bot_sessions` count.
 `visitor_days` sums each day's unique visitors: hashes from different days
 cannot be matched, so there is no unique-visitor count over a whole window.
-The hub's in-memory ingest counters (previously `/api/v1/hub/status`) have no
-endpoint any more; the dashboard's daemons panel reads `agents` and recent
+The hub keeps no ingest counters; the daemon counts its own beacons and drops
+in its journal, and the dashboard's daemons panel reads `agents` and recent
 telemetry events instead.
 
 ### 7.6 Troubleshooting telemetry

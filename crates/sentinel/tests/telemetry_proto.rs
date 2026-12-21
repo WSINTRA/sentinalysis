@@ -2,7 +2,7 @@
 //! carries no identity, address or user-agent field.
 
 use prost::Message;
-use sentinel::hub::pb::{EdgeStats, TelemetryEvent, TelemetryRequest};
+use sentinel::hub::pb::{TelemetryEvent, TelemetryRequest};
 
 fn request() -> TelemetryRequest {
     TelemetryRequest {
@@ -21,13 +21,6 @@ fn request() -> TelemetryRequest {
             measures: [("ms.assets".to_string(), 9100.0)].into(),
             labels: [("ok".to_string(), "true".to_string())].into(),
         }],
-        edge: Some(EdgeStats {
-            beacons_accepted: 4,
-            events_accepted: 9,
-            refused: [("origin".to_string(), 1)].into(),
-            dropped: [("bad_field".to_string(), 2)].into(),
-            buffer_dropped: 0,
-        }),
     }
 }
 
@@ -50,7 +43,7 @@ fn test_seq_absent_stays_absent() {
 #[test]
 fn test_telemetry_messages_have_no_identity_or_address_fields() {
     let proto = include_str!("../proto/sentinel.proto");
-    for message in ["TelemetryRequest", "TelemetryEvent", "EdgeStats"] {
+    for message in ["TelemetryRequest", "TelemetryEvent"] {
         let start = proto.find(&format!("message {message} {{")).unwrap();
         let body = &proto[start..start + proto[start..].find("\n}").unwrap()];
         let fields: Vec<&str> = body

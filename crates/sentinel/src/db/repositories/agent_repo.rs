@@ -60,7 +60,7 @@ impl AgentRepository {
 
     /// Agent ids that stored telemetry events since `since`. The read
     /// service uses it as "this daemon is relaying telemetry right now":
-    /// the hub's edge counters live only in the hub process.
+    /// the hub keeps no ingest counters of its own.
     ///
     /// # Errors
     /// Database failure.

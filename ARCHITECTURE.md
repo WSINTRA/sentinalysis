@@ -242,9 +242,9 @@ a caller sees: a `read:telemetry` key reads exactly the apps on its
 `api_keys.telemetry_apps` row (empty = none; `/insights` for any other app is
 403), and a `read:ops` key reads the operational data — hosts and metrics,
 nginx and Docker logs, the security summary and the log browser. The hub has
-no HTTP side; the old in-memory ingest counters (`TelemetryStats`) are still
-counted but nothing displays them (the dashboard's daemons panel derives
-liveness from `agents.last_seen_at` and recent telemetry events).
+no HTTP side and keeps no ingest counters of its own; the dashboard's daemons
+panel derives liveness from `agents.last_seen_at` and recent telemetry events,
+and the daemon counts its own beacons and drops in its journal.
 
 **The dashboard** is `web/`: React + Vite + Mantine + TanStack Query/Router,
 built to static files. nginx serves it at the public name and proxies `/api/`

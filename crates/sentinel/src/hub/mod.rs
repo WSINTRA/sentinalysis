@@ -17,5 +17,4 @@ pub mod grpc;
 pub mod keys_cli;
 pub mod retention;
 pub mod run_hub;
-pub mod telemetry_stats;
 pub mod validate;

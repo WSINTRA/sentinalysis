@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use sentinel::config::{BeaconAppConfig, BeaconConfig};
 use sentinel::daemon::beacon::{
-    BeaconState, Flushed, SendError, TelemetrySink, configure, flush_once, refused_counts,
+    BeaconState, Flushed, SendError, TelemetrySink, configure, flush_once,
 };
 use sentinel::hub::pb::{TelemetryEvent, TelemetryRequest};
 
@@ -147,17 +147,6 @@ async fn test_refusals_by_reason() {
         assert_eq!(resp.status(), want, "case {i}");
     }
     assert_eq!(state.buffered(), 0);
-    let refused = refused_counts(&state);
-    for reason in [
-        "unknown_app",
-        "origin",
-        "too_large",
-        "bad_json",
-        "bad_session",
-    ] {
-        assert!(refused.contains_key(reason), "{reason}: {refused:?}");
-    }
-    assert_eq!(refused["origin"], 2);
 }
 
 #[actix_web::test]
@@ -253,21 +242,20 @@ async fn filled_state() -> web::Data<BeaconState> {
 }
 
 #[actix_web::test]
-async fn test_flush_sends_events_with_edge_counters_once() {
+async fn test_flush_sends_buffered_events_and_then_nothing() {
     let state = filled_state().await;
     let fake = hub(Ok(()));
     assert_eq!(flush_once(&state, &fake, 500).await, Flushed::Sent(2));
     assert_eq!(flush_once(&state, &fake, 500).await, Flushed::Nothing);
     let seen = fake.seen.lock().unwrap();
-    let edge = seen[0].edge.clone().unwrap();
-    assert_eq!((edge.beacons_accepted, edge.events_accepted), (1, 2));
-    assert_eq!(edge.refused["bad_json"], 1);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].events.len(), 2);
 }
 
 #[actix_web::test]
-async fn test_flush_reports_refusals_when_no_event_waits() {
-    // Every beacon refused (a misconfigured origin): the counters must still
-    // reach the hub, or its counters never show the fault.
+async fn test_flush_with_no_buffered_events_sends_nothing() {
+    // Every beacon refused (a misconfigured origin): nothing is buffered,
+    // so the flush sends nothing at all.
     let state = web::Data::new(BeaconState::new(&config()));
     let app = service!(state);
     let req = post(&start()).insert_header(("origin", "https://evil.example"));
@@ -276,12 +264,8 @@ async fn test_flush_reports_refusals_when_no_event_waits() {
         StatusCode::FORBIDDEN
     );
     let fake = hub(Ok(()));
-    assert_eq!(flush_once(&state, &fake, 500).await, Flushed::Sent(0));
     assert_eq!(flush_once(&state, &fake, 500).await, Flushed::Nothing);
-    let seen = fake.seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    assert!(seen[0].events.is_empty());
-    assert_eq!(seen[0].edge.clone().unwrap().refused["origin"], 1);
+    assert!(fake.seen.lock().unwrap().is_empty());
 }
 
 #[actix_web::test]
@@ -294,9 +278,6 @@ async fn test_flush_requeues_on_transient_failure() {
     assert_eq!(state.buffered(), 2);
     let fake = hub(Ok(()));
     assert_eq!(flush_once(&state, &fake, 500).await, Flushed::Sent(2));
-    // Counters from the failed attempt were kept for the next report.
-    let edge = fake.seen.lock().unwrap()[0].edge.clone().unwrap();
-    assert_eq!(edge.beacons_accepted, 1);
     let names: Vec<String> = fake.seen.lock().unwrap()[0]
         .events
         .iter()
@@ -311,8 +292,6 @@ async fn test_flush_drops_batch_the_hub_refuses() {
     let refused = flush_once(&state, &hub(Err(SendError::Rejected("fake".into()))), 500).await;
     assert_eq!(refused, Flushed::Refused(2));
     assert_eq!(state.buffered(), 0);
-    let edge = state.take_edge_stats();
-    assert_eq!(edge.dropped["hub_refused"], 2);
 }
 
 #[actix_web::test]

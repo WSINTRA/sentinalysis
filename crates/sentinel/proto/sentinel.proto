@@ -69,8 +69,8 @@ message ParsedLogEntry {
 
 message TelemetryRequest {
   repeated TelemetryEvent events = 1;
-  // The daemon's beacon-route counters since its last successful report.
-  EdgeStats edge = 2;
+  reserved 2;
+  reserved "edge";
 }
 
 // One validated beacon event. There is deliberately no field for an IP
@@ -89,14 +89,6 @@ message TelemetryEvent {
   bool bot = 11;
   map<string, double> measures = 12;
   map<string, string> labels = 13;
-}
-
-message EdgeStats {
-  uint64 beacons_accepted = 1;
-  uint64 events_accepted = 2;
-  map<string, uint64> refused = 3;   // whole beacons, by reason
-  map<string, uint64> dropped = 4;   // single events, by reason
-  uint64 buffer_dropped = 5;         // oldest events dropped while the hub was away
 }
 
 message Ack {

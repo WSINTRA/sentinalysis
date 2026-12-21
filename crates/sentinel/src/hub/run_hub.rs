@@ -12,7 +12,6 @@ use crate::error::SentinelError;
 use crate::hub::grpc::IngestService;
 use crate::hub::pb::ingest_server::IngestServer;
 use crate::hub::retention;
-use crate::hub::telemetry_stats::TelemetryStats;
 use sentinel_auth::AuthService;
 
 /// Runs the hub until SIGINT/SIGTERM.
@@ -42,12 +41,7 @@ pub async fn run(pool: PgPool, config: crate::config::Config) -> Result<(), Sent
 
     // gRPC ingestion server.
     let grpc_addr = resolve_addr(&hub.grpc_host, hub.grpc_port)?;
-    let stats = TelemetryStats::new();
-    let grpc_service = IngestServer::new(
-        IngestService::new(pool.clone())
-            .with_auth(grpc_auth)
-            .with_stats(stats.clone()),
-    );
+    let grpc_service = IngestServer::new(IngestService::new(pool.clone()).with_auth(grpc_auth));
     let grpc_task = spawn_grpc(grpc_addr, grpc_service, tls, cancel.clone())?;
 
     // Daily retention prune.

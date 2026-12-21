@@ -24,7 +24,6 @@ use crate::hub::pb::{
     Ack, LogLine, LogsRequest, MetricPoint, MetricsRequest, ParsedLogEntry, TelemetryEvent,
     TelemetryRequest,
 };
-use crate::hub::telemetry_stats::TelemetryStats;
 use crate::hub::validate;
 use crate::wire;
 use sentinel_auth::{AuthError, AuthService, Denied, Permission, Principal};
@@ -38,7 +37,6 @@ pub struct IngestService {
     logs: LogEntryRepository,
     services: ServiceRepository,
     telemetry: TelemetryRepository,
-    stats: TelemetryStats,
 }
 
 impl IngestService {
@@ -52,15 +50,7 @@ impl IngestService {
             logs: LogEntryRepository::new(pool.clone()),
             services: ServiceRepository::new(pool.clone()),
             telemetry: TelemetryRepository::new(pool),
-            stats: TelemetryStats::new(),
         }
-    }
-
-    /// Shares telemetry counters with the HTTP status endpoint.
-    #[must_use]
-    pub fn with_stats(mut self, stats: TelemetryStats) -> Self {
-        self.stats = stats;
-        self
     }
 
     /// Uses `auth` instead of building its own authenticator. The hub
@@ -469,15 +459,11 @@ impl Ingest for IngestService {
             .and_then(|()| principal.bound_agent_id())
         {
             Ok(agent_id) => agent_id,
-            Err(denied) => {
-                self.stats.reject("permission", 1);
-                return Err(denied_status(denied));
-            }
+            Err(denied) => return Err(denied_status(denied)),
         };
 
         let req = request.into_inner();
         if req.events.len() > wire::MAX_TELEMETRY_EVENTS {
-            self.stats.reject("batch_too_large", 1);
             return Err(Status::invalid_argument(format!(
                 "batch exceeds {} events",
                 wire::MAX_TELEMETRY_EVENTS
@@ -507,9 +493,6 @@ impl Ingest for IngestService {
                 "telemetry for an app not on this key's allowlist (hub-key allow-telemetry)"
             );
         }
-        self.stats.reject("app_not_allowed", not_allowed);
-        self.stats.reject("invalid", invalid);
-
         let stored = if rows.is_empty() {
             0
         } else {
@@ -519,8 +502,6 @@ impl Ingest for IngestService {
                 .map_err(|e| Status::internal(e.to_string()))?
         };
         let duplicates = (rows.len() as u64).saturating_sub(stored);
-        self.stats
-            .forwarded(agent_id, now, stored, duplicates, req.edge.as_ref());
 
         tracing::debug!(
             agent_id,
