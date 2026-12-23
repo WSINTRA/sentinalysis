@@ -1,13 +1,14 @@
 import { BarChart } from "@mantine/charts";
 import { Group, SimpleGrid, Stack, Text, Title } from "@mantine/core";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
-import type { Insights } from "../api/types";
+import type { Days, Insights } from "../api/types";
 import { ChartCard } from "../components/ChartCard";
 import { DataTable } from "../components/DataTable";
 import { DaysSelect } from "../components/Selects";
 import { PageError, PageLoader } from "../components/Status";
+import { TelemetryEventsTable } from "../components/TelemetryEventsTable";
 import { StatTiles } from "../components/Tiles";
-import { useTelemetryInsights } from "../hooks/queries";
+import { useTelemetryEvents, useTelemetryInsights } from "../hooks/queries";
 import { formatNumber, formatTime } from "../util/format";
 
 const DAY_OPTIONS = [1, 7, 14, 30, 90] as const;
@@ -40,15 +41,16 @@ export function TelemetryDetailPage() {
       ) : insights.isError ? (
         <PageError error={insights.error} />
       ) : (
-        <TelemetryBody data={insights.data} />
+        <TelemetryBody data={insights.data} days={days} />
       )}
     </Stack>
   );
 }
 
-function TelemetryBody({ data }: { data: Insights }) {
+function TelemetryBody({ data, days }: { data: Insights; days: Days }) {
   const { totals } = data;
   const dailyChart = data.daily.map((row) => ({ day: row.day, visitors: row.visitors }));
+  const events = useTelemetryEvents(data.app, days);
 
   return (
     <Stack gap="md">
@@ -195,6 +197,15 @@ function TelemetryBody({ data }: { data: Insights }) {
             { header: "Sessions", numeric: true, render: (row) => formatNumber(row.sessions) },
           ]}
         />
+      </ChartCard>
+      <ChartCard title="Raw events">
+        {events.isPending ? (
+          <PageLoader />
+        ) : events.isError ? (
+          <PageError error={events.error} />
+        ) : (
+          <TelemetryEventsTable events={events.data} />
+        )}
       </ChartCard>
     </Stack>
   );

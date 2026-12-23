@@ -96,3 +96,12 @@ export function useTelemetryInsights(app: string, days: Days) {
     placeholderData: keepPreviousData,
   });
 }
+
+/** The raw event browser: the newest events of one app in the window. */
+export function useTelemetryEvents(app: string, days: Days) {
+  return useQuery({
+    queryKey: ["telemetry-events", app, days],
+    queryFn: ({ signal }) => api.telemetryEvents(app, { days }, signal),
+    placeholderData: keepPreviousData,
+  });
+}

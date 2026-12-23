@@ -13,6 +13,7 @@ import type {
   SecurityParams,
   SecuritySummaryResponse,
   StatusResponse,
+  TelemetryEventRow,
   VhostsResponse,
 } from "./types";
 
@@ -155,4 +156,18 @@ export const api = {
   telemetryApps: (signal?: AbortSignal) => request<string[]>("/api/v1/telemetry/apps", signal),
   telemetryInsights: (app: string, days: Days, signal?: AbortSignal) =>
     request<Insights>(`/api/v1/telemetry/insights${queryString({ app, days })}`, signal),
+  telemetryEvents: (
+    app: string,
+    params: { days: Days; name?: string; limit?: number },
+    signal?: AbortSignal,
+  ) =>
+    request<TelemetryEventRow[]>(
+      `/api/v1/telemetry/events${queryString({
+        app,
+        days: params.days,
+        name: params.name,
+        limit: params.limit,
+      })}`,
+      signal,
+    ),
 };

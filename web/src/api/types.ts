@@ -308,3 +308,20 @@ export interface Insights {
   outcomes: OutcomeRow[];
   milestones: MilestoneRow[];
 }
+
+/** One stored telemetry event as the raw browser shows it. */
+export interface TelemetryEventRow {
+  id: string;
+  timestamp: string;
+  name: string;
+  session: string;
+  seq: number | null;
+  idx: number;
+  app_version: string;
+  visitor: string | null;
+  browser: string;
+  os: string;
+  bot: boolean;
+  labels: Record<string, string>;
+  measures: Record<string, number>;
+}

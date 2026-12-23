@@ -697,6 +697,7 @@ operational ones):
 | `GET /api/v1/status` | any key | clock, version and the key's read permissions |
 | `GET /api/v1/telemetry/apps` | `read:telemetry` | the apps on the key row |
 | `GET /api/v1/telemetry/insights?app=demo-game&days=7` | `read:telemetry` | the whole insights document; or `from=2026-12-01&to=2026-12-07` (UTC dates, inclusive), up to 366 days |
+| `GET /api/v1/telemetry/events?app=demo-game&days=7[&name=read][&limit=200]` | `read:telemetry` | the most recent raw events, newest first, with every stored label and measure (bots included, flagged); `limit` 1..=500 |
 | `GET /api/v1/hosts` | `read:ops` | daemons: online, last seen, latest metrics, telemetry active |
 | `GET /api/v1/hosts/{host}/metrics?range=24h` | `read:ops` | downsampled CPU, memory, disk, load and network series (`1h`, `6h`, `24h`, `7d`) |
 | `GET /api/v1/nginx/services?days=1` | `read:ops` | per vhost: requests, 5xx, noise, client IPs, p95, threats |

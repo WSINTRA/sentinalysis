@@ -10,6 +10,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 use sqlx::types::Json;
 use sqlx::{PgPool, Postgres, QueryBuilder};
+use uuid::Uuid;
 
 use crate::error::SentinelError;
 
@@ -140,6 +141,31 @@ impl TelemetryRepository {
             .bind(q.from)
             .bind(q.to)
             .fetch_one(&self.pool)
+            .await?)
+    }
+
+    /// The most recent raw events for `app` in `[from, to)`, newest first:
+    /// whole stored rows, every label and measure included, bots flagged
+    /// rather than filtered. `name` narrows to one event kind; `limit`
+    /// bounds the page.
+    ///
+    /// # Errors
+    /// Database failure.
+    pub async fn recent_events(
+        &self,
+        app: &str,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        name: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<TelemetryEventRow>, SentinelError> {
+        Ok(sqlx::query_as::<_, TelemetryEventRow>(RECENT_EVENTS)
+            .bind(app)
+            .bind(from)
+            .bind(to)
+            .bind(name)
+            .bind(limit)
+            .fetch_all(&self.pool)
             .await?)
     }
 }
@@ -295,7 +321,20 @@ const MILESTONES: &str = concat!(
             count(DISTINCT session) AS sessions
      FROM telemetry_events WHERE NOT bot AND name = 'ms' AND ",
     scope!(),
-    " GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 100"
+    " ORDER BY 3 DESC LIMIT 100"
+);
+
+/// The raw event browser: whole rows for one app and window, newest
+/// first. Bots are kept and flagged (this is diagnostics, not insight);
+/// `$4` is an optional event-name filter, `$5` the page size.
+const RECENT_EVENTS: &str = concat!(
+    "SELECT id, timestamp, name, session, seq, idx, app_version, visitor, browser, os, bot,
+            labels, measures
+     FROM telemetry_events WHERE ",
+    scope!(),
+    " AND ($4::text IS NULL OR name = $4)
+     ORDER BY timestamp DESC, id DESC
+     LIMIT $5"
 );
 
 /// The whole insights document (`GET /api/v1/telemetry/insights`).
@@ -403,6 +442,25 @@ pub struct MilestoneRow {
     pub sessions: i64,
 }
 
+/// One stored event as the read API shows it: the whole raw payload,
+/// every label and measure the page sent.
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct TelemetryEventRow {
+    pub id: Uuid,
+    pub timestamp: DateTime<Utc>,
+    pub name: String,
+    pub session: String,
+    pub seq: Option<i64>,
+    pub idx: i32,
+    pub app_version: String,
+    pub visitor: Option<String>,
+    pub browser: String,
+    pub os: String,
+    pub bot: bool,
+    pub labels: Json<BTreeMap<String, String>>,
+    pub measures: Json<BTreeMap<String, f64>>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,5 +510,22 @@ mod tests {
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn test_recent_events_is_scoped_bounded_and_keeps_bots() {
+        assert!(
+            RECENT_EVENTS.contains("app = $1 AND timestamp >= $2 AND timestamp < $3"),
+            "{RECENT_EVENTS}"
+        );
+        assert!(
+            RECENT_EVENTS.contains("($4::text IS NULL OR name = $4)"),
+            "{RECENT_EVENTS}"
+        );
+        assert!(RECENT_EVENTS.ends_with("LIMIT $5"), "{RECENT_EVENTS}");
+        assert!(
+            !RECENT_EVENTS.contains("NOT bot"),
+            "the raw browser shows bots, flagged: {RECENT_EVENTS}"
+        );
     }
 }

@@ -21,7 +21,7 @@ use sentinel::db::repositories::system_metric_repo::SystemMetricRepository;
 use sentinel::db::repositories::telemetry_repo::TelemetryRepository;
 use sentinel_auth::{AuthError, AuthService, Permission, Principal};
 
-use crate::query::InsightsQuery;
+use crate::query::{EventsQuery, InsightsQuery};
 
 /// What the handlers share.
 pub struct HttpState {
@@ -54,6 +54,7 @@ pub fn configure(cfg: &mut web::ServiceConfig, state: web::Data<HttpState>) {
         .route("/api/v1/status", web::get().to(status))
         .route("/api/v1/telemetry/apps", web::get().to(apps))
         .route("/api/v1/telemetry/insights", web::get().to(insights))
+        .route("/api/v1/telemetry/events", web::get().to(events))
         .route("/api/v1/hosts", web::get().to(crate::ops::hosts))
         .route(
             "/api/v1/hosts/{host}/metrics",
@@ -248,6 +249,36 @@ async fn insights(
     }
     match state.telemetry.insights(&query.app, from, to).await {
         Ok(insights) => secure(HttpResponse::Ok()).json(insights),
+        Err(e) => internal(&e),
+    }
+}
+
+/// `?app=demo-game&days=7[&name=read][&limit=200]`: the most recent raw
+/// events, newest first, with every stored label and measure. Bots are
+/// included and flagged. An app outside the key's allowlist is 403.
+async fn events(
+    req: HttpRequest,
+    query: web::Query<EventsQuery>,
+    state: web::Data<HttpState>,
+) -> HttpResponse {
+    let principal = match require(&req, &state, Permission::ReadTelemetry).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let (from, to, name, limit) = match query.window(Utc::now()) {
+        Ok(w) => w,
+        Err(e) => return bad_request(&e),
+    };
+    if !principal.may_read(&query.app) {
+        return secure(HttpResponse::Forbidden())
+            .json(serde_json::json!({ "error": "key cannot read this app" }));
+    }
+    match state
+        .telemetry
+        .recent_events(&query.app, from, to, name.as_deref(), limit)
+        .await
+    {
+        Ok(rows) => secure(HttpResponse::Ok()).json(rows),
         Err(e) => internal(&e),
     }
 }

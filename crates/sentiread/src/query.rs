@@ -16,6 +16,12 @@ pub const MAX_OPS_DAYS: i64 = 30;
 pub const MAX_SEARCH_DAYS: i64 = 7;
 /// Longest accepted search string, in characters.
 pub const MAX_SEARCH_CHARS: usize = 200;
+/// Longest accepted raw-event name filter (the stored name rule).
+pub const MAX_EVENT_NAME_CHARS: usize = 32;
+/// Longest page the raw events endpoint serves.
+pub const MAX_EVENT_LIMIT: i64 = 500;
+/// Default page size for raw events.
+pub const DEFAULT_EVENT_LIMIT: i64 = 200;
 /// Stored `log_entries.level` vocabulary.
 pub const LEVELS: [&str; 6] = ["debug", "info", "warn", "error", "critical", "security"];
 /// Stored `log_entries.threat_level` vocabulary.
@@ -43,6 +49,50 @@ impl InsightsQuery {
     pub fn window(&self, now: DateTime<Utc>) -> Result<(DateTime<Utc>, DateTime<Utc>), String> {
         sentinel::telemetry::validate_app_name(&self.app)?;
         window(self.days, self.from, self.to, 7, MAX_DAYS, now)
+    }
+}
+
+/// The raw events endpoint's resolved query: the `[from, to)` window, the
+/// validated name filter and the page size.
+pub type EventsWindow = (DateTime<Utc>, DateTime<Utc>, Option<String>, i64);
+
+/// The raw telemetry events query (`?app=…&days=7[&name=read][&limit=200]`).
+#[derive(Debug, Deserialize)]
+pub struct EventsQuery {
+    pub app: String,
+    pub days: Option<i64>,
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+    pub name: Option<String>,
+    pub limit: Option<i64>,
+}
+
+impl EventsQuery {
+    /// The `[from, to)` window, the validated name filter and the page
+    /// size, or why they are refused.
+    ///
+    /// # Errors
+    /// A message for a bad app, window, name or limit.
+    pub fn window(&self, now: DateTime<Utc>) -> Result<EventsWindow, String> {
+        sentinel::telemetry::validate_app_name(&self.app)?;
+        let (from, to) = window(self.days, self.from, self.to, 7, MAX_DAYS, now)?;
+        let name = match self.name.as_deref() {
+            None => None,
+            Some(name) => {
+                let name = name.trim();
+                if !sentinel::telemetry::envelope::is_valid_name(name, MAX_EVENT_NAME_CHARS) {
+                    return Err(format!(
+                        "name must match [a-z][a-z0-9_.:-]* and be 1..={MAX_EVENT_NAME_CHARS} characters"
+                    ));
+                }
+                Some(name.to_string())
+            }
+        };
+        let limit = self.limit.unwrap_or(DEFAULT_EVENT_LIMIT);
+        if !(1..=MAX_EVENT_LIMIT).contains(&limit) {
+            return Err(format!("limit must be 1..={MAX_EVENT_LIMIT}"));
+        }
+        Ok((from, to, name, limit))
     }
 }
 
@@ -212,6 +262,17 @@ mod tests {
         }
     }
 
+    fn events(name: Option<&str>, limit: Option<i64>) -> EventsQuery {
+        EventsQuery {
+            app: "demo-game".into(),
+            days: None,
+            from: None,
+            to: None,
+            name: name.map(str::to_string),
+            limit,
+        }
+    }
+
     #[test]
     fn test_window_days_and_dates() {
         let (from, to) = q(None, None, None).window(now()).unwrap();
@@ -231,6 +292,31 @@ mod tests {
         let mut bad = q(None, None, None);
         bad.app = "Bad App".into();
         assert!(bad.window(now()).is_err());
+    }
+
+    #[test]
+    fn test_events_query_name_and_limit() {
+        let (from, to, name, limit) = events(None, None).window(now()).unwrap();
+        assert_eq!((to - from).num_days(), 7);
+        assert_eq!(name, None);
+        assert_eq!(limit, DEFAULT_EVENT_LIMIT);
+        let (_, _, name, limit) = events(Some(" read "), Some(50)).window(now()).unwrap();
+        assert_eq!(name.as_deref(), Some("read"));
+        assert_eq!(limit, 50);
+        assert!(events(Some("Read"), None).window(now()).is_err());
+        assert!(events(Some(""), None).window(now()).is_err());
+        assert!(
+            events(Some(&"x".repeat(MAX_EVENT_NAME_CHARS + 1)), None)
+                .window(now())
+                .is_err()
+        );
+        assert!(events(None, Some(0)).window(now()).is_err());
+        assert!(
+            events(None, Some(MAX_EVENT_LIMIT + 1))
+                .window(now())
+                .is_err()
+        );
+        assert!(events(None, Some(MAX_EVENT_LIMIT)).window(now()).is_ok());
     }
 
     #[test]

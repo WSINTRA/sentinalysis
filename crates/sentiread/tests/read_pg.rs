@@ -173,6 +173,129 @@ async fn test_unscoped_reader_sees_no_apps_and_no_insights() {
         .unwrap();
 }
 
+#[actix_web::test]
+async fn test_raw_events_round_trip_filters_and_scoping() {
+    let Some(pool) = pool().await else {
+        eprintln!("SENTINEL_TEST_DATABASE_URL not set; skipping");
+        return;
+    };
+    let app = unique_app("raw");
+    let foreign = unique_app("other");
+    let now = Utc::now();
+    let mut labels = BTreeMap::new();
+    labels.insert("page".to_string(), "blog/how-we-build".to_string());
+    labels.insert("via".to_string(), "twitter".to_string());
+    let mut measures = BTreeMap::new();
+    measures.insert("ms".to_string(), 4123.0);
+    TelemetryRepository::new(pool.clone())
+        .insert_batch(&[
+            InsertTelemetryEvent {
+                app: app.clone(),
+                agent_id: "pg-agent".into(),
+                session: "q7Z2mX0bYk4uTn1a".into(),
+                seq: Some(0),
+                idx: 0,
+                name: "start".into(),
+                timestamp: now - Duration::seconds(60),
+                app_version: "beta1".into(),
+                visitor: None,
+                browser: "safari".into(),
+                os: "ios".into(),
+                bot: true,
+                measures: BTreeMap::new(),
+                labels: BTreeMap::new(),
+            },
+            InsertTelemetryEvent {
+                app: app.clone(),
+                agent_id: "pg-agent".into(),
+                session: "q7Z2mX0bYk4uTn1a".into(),
+                seq: Some(0),
+                idx: 1,
+                name: "read".into(),
+                timestamp: now,
+                app_version: "beta1".into(),
+                visitor: Some("0123456789abcdef".into()),
+                browser: "chrome".into(),
+                os: "ios".into(),
+                bot: false,
+                measures,
+                labels,
+            },
+        ])
+        .await
+        .unwrap();
+
+    let key = reader_key(&pool, &["read:telemetry"], std::slice::from_ref(&app)).await;
+    let state = web::Data::new(sentiread::http::HttpState::new(pool.clone()));
+    let svc =
+        test::init_service(App::new().configure(|c| sentiread::http::configure(c, state.clone())))
+            .await;
+    let get = |uri: &str| {
+        test::TestRequest::get()
+            .uri(uri)
+            .insert_header(("x-api-key", key.as_str()))
+            .peer_addr("198.51.100.7:4000".parse().unwrap())
+            .to_request()
+    };
+
+    // The whole window: newest first, bots included and flagged, the raw
+    // labels and measures round-trip.
+    let uri = format!("/api/v1/telemetry/events?app={app}&days=7");
+    let resp = test::call_service(&svc, get(&uri)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let rows: Vec<serde_json::Value> = test::read_body_json(resp).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "read");
+    assert_eq!(rows[0]["labels"]["page"], "blog/how-we-build");
+    assert_eq!(rows[0]["labels"]["via"], "twitter");
+    assert_eq!(rows[0]["measures"]["ms"], 4123.0);
+    assert_eq!(rows[0]["bot"], false);
+    assert_eq!(rows[0]["session"], "q7Z2mX0bYk4uTn1a");
+    assert_eq!(rows[1]["name"], "start");
+    assert_eq!(rows[1]["bot"], true);
+
+    // The name filter, the page size and the window bounds.
+    let uri = format!("/api/v1/telemetry/events?app={app}&days=7&name=read");
+    let rows: Vec<serde_json::Value> =
+        test::read_body_json(test::call_service(&svc, get(&uri)).await).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "read");
+    let uri = format!("/api/v1/telemetry/events?app={app}&days=7&limit=1");
+    let rows: Vec<serde_json::Value> =
+        test::read_body_json(test::call_service(&svc, get(&uri)).await).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "read");
+    let uri = format!("/api/v1/telemetry/events?app={app}&days=7&name=Read");
+    assert_eq!(
+        test::call_service(&svc, get(&uri)).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let uri = format!("/api/v1/telemetry/events?app={app}&days=7&limit=0");
+    assert_eq!(
+        test::call_service(&svc, get(&uri)).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // A foreign app is refused.
+    let uri = format!("/api/v1/telemetry/events?app={foreign}&days=7");
+    assert_eq!(
+        test::call_service(&svc, get(&uri)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    sqlx::query("DELETE FROM api_keys WHERE name = $1")
+        .bind(format!("read-{}", &key[4..12]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM telemetry_events WHERE app = $1 OR app = $2")
+        .bind(&app)
+        .bind(&foreign)
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
 /// A GET request with the key from a test caller address.
 macro_rules! get {
     ($uri:expr, $key:expr) => {
