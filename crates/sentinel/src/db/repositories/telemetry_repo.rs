@@ -321,7 +321,7 @@ const MILESTONES: &str = concat!(
             count(DISTINCT session) AS sessions
      FROM telemetry_events WHERE NOT bot AND name = 'ms' AND ",
     scope!(),
-    " ORDER BY 3 DESC LIMIT 100"
+    " GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 100"
 );
 
 /// The raw event browser: whole rows for one app and window, newest
@@ -509,6 +509,9 @@ mod tests {
                 sql.contains("NOT bot") || sql.contains("NOT e.bot"),
                 "{sql}"
             );
+            // Every grouped query must group: a missing GROUP BY is a parse
+            // error the database only reports when the endpoint runs.
+            assert!(sql.contains("GROUP BY"), "{sql}");
         }
     }
 
